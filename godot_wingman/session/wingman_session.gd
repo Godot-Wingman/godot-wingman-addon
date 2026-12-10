@@ -73,7 +73,6 @@ const AI_APP_NAMES := [
 	["claude", "Claude Desktop"],
 	["codex", "Codex"],
 	["cursor", "Cursor"],
-	["gemini", "Gemini CLI"],
 	["antigravity", "Antigravity"],
 	["windsurf", "Windsurf"],
 	["visual studio code", "VS Code"],

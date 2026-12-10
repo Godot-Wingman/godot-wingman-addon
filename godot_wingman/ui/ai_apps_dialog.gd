@@ -30,7 +30,6 @@ const DOWNLOAD_PAGES := {
 	"claude-desktop": "https://claude.com/download",
 	"claude-code": "https://claude.com/product/claude-code",
 	"cursor": "https://cursor.com/download",
-	"gemini-cli": "https://github.com/google-gemini/gemini-cli",
 	"windsurf": "https://windsurf.com/download",
 	# Pages of the apps' own documentation (the pages the setup code was checked against).
 	"antigravity": "https://antigravity.google/docs/mcp",

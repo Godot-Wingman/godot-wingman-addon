@@ -1,6 +1,6 @@
 # Godot Wingman addon
 
-This is the editor half of [Godot Wingman](https://github.com/Godot-Wingman/godot-wingman), which lets AI apps (Claude, Codex, Cursor, Gemini CLI, Windsurf, VS Code and other MCP clients) use the Godot editor: build scenes, write scripts, run the game, play it with real input, read the errors and fix them. Every change goes through the editor's undo history.
+This is the editor half of [Godot Wingman](https://github.com/Godot-Wingman/godot-wingman), which lets AI apps (Claude, Codex, Cursor, Windsurf, VS Code and other MCP clients) use the Godot editor: build scenes, write scripts, run the game, play it with real input, read the errors and fix them. Every change goes through the editor's undo history.
 
 The other half is a small program that your AI app starts (an MCP server). The addon talks to it over a local connection on 127.0.0.1 with a secret token.
 
