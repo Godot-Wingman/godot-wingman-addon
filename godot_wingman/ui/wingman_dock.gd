@@ -289,6 +289,12 @@ func _build_ai_card(connection_id: int, connection: Dictionary) -> Control:
 	mode_button.tooltip_text = "What %s may do in this editor. %s keeps this choice in this project.\n\n%s" % [connection["name"], WingmanSession.get_app_display_name(connection["ai_client"]), MODE_TOOLTIP]
 	mode_button.item_selected.connect(func(index: int) -> void: _session.set_connection_mode(connection_id, WingmanSession.MODES[index]))
 	name_row.add_child(mode_button)
+	var images_box := CheckBox.new()
+	images_box.text = "Images"
+	images_box.button_pressed = bool(connection["send_images"])
+	images_box.tooltip_text = "Send screenshots and pictures from the chat to %s. Turn this off when its model cannot see pictures; it then reads the scene as text. %s keeps this choice in this project." % [connection["name"], WingmanSession.get_app_display_name(connection["ai_client"])]
+	images_box.toggled.connect(func(is_on: bool) -> void: _session.set_connection_send_images(connection_id, is_on))
+	name_row.add_child(images_box)
 
 	var details_label := _make_small_label("")
 	rows.add_child(details_label)

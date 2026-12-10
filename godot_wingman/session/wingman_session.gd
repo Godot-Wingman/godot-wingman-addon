@@ -107,6 +107,8 @@ var _is_chat_save_planned := false
 
 ## AI app (ai_client) -> the mode last chosen for it, saved in the project.
 var _saved_app_modes: Dictionary = {}
+## AI app -> false when the person turned "Images" off for it (its model cannot see pictures).
+var _saved_app_images: Dictionary = {}
 var _next_activity_id := 1
 var _is_dialog_open := false
 ## The activity entry whose approval dialog is open now, or -1. Other waiting entries
@@ -129,6 +131,10 @@ func _init(tree: SceneTree, addon_directory: String) -> void:
 			for ai_client: String in saved_app_modes:
 				if MODES.has(String(saved_app_modes[ai_client])):
 					_saved_app_modes[ai_client] = String(saved_app_modes[ai_client])
+		var saved_app_images: Variant = settings.get_value("permissions", "ai_images", {})
+		if saved_app_images is Dictionary:
+			for ai_client: String in saved_app_images:
+				_saved_app_images[ai_client] = bool(saved_app_images[ai_client])
 	_load_chat()
 	_change_watcher = EditorChangeWatcher.new(self, notices)
 
@@ -174,6 +180,7 @@ func add_connection(connection_id: int, description: Dictionary) -> void:
 		"ai_client": ai_client,
 		"name": display_name,
 		"mode": String(_saved_app_modes.get(ai_client, default_mode)),
+		"send_images": bool(_saved_app_images.get(ai_client, true)),
 		"server_mode": server_mode if MODES.has(server_mode) else "full",
 		"server_version": String(description.get("server_version", "")),
 		"tools_allowed": {},
@@ -240,6 +247,28 @@ func set_connection_mode(connection_id: int, mode: String) -> void:
 	connections_changed.emit()
 
 
+## Turns pictures (screenshots, pictures attached in the chat) on or off for one connected AI.
+## Its app keeps the choice in this project, and the AI is told with its next tool result.
+func set_connection_send_images(connection_id: int, send_images: bool) -> void:
+	var connection: Dictionary = connections.get(connection_id, {})
+	if connection.is_empty() or bool(connection["send_images"]) == send_images:
+		return
+	connection["send_images"] = send_images
+	_saved_app_images[connection["ai_client"]] = send_images
+	_save_settings()
+	_add_event(connection_id, "You turned pictures %s for %s." % ["on" if send_images else "off", connection["name"]])
+	notices.tell_one(connection_id, NoticeBoard.KIND_PERMISSION_CHANGED, "The person turned pictures %s for you. %s" % [
+		"on" if send_images else "off",
+		"You get screenshots again." if send_images else "Screenshots now come back as text; read the state with get_scene_tree and get_properties (get_game_tree while the game runs).",
+	])
+	connections_changed.emit()
+
+
+## Whether pictures may be sent to a connection (true when it is not connected).
+func get_send_images(connection_id: int) -> bool:
+	return bool(connections.get(connection_id, {}).get("send_images", true))
+
+
 ## The mode for AI apps that have none saved yet.
 func set_default_mode(mode: String) -> void:
 	if not MODES.has(mode) or mode == default_mode:
@@ -280,6 +309,7 @@ func _save_settings() -> void:
 	settings.load(SETTINGS_PATH)
 	settings.set_value("permissions", "mode", default_mode)
 	settings.set_value("permissions", "ai_modes", _saved_app_modes)
+	settings.set_value("permissions", "ai_images", _saved_app_images)
 	settings.save(SETTINGS_PATH)
 
 

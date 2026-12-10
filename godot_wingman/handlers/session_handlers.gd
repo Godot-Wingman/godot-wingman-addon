@@ -23,6 +23,8 @@ func register_methods(dispatcher: RefCounted) -> void:
 	dispatcher.register_method("finish_tool_call", _finish_tool_call)
 	dispatcher.register_method("get_session_state", _get_session_state)
 	dispatcher.register_method("set_editor_permission_mode", _set_editor_permission_mode)
+	dispatcher.register_method("get_connection_settings", _get_connection_settings)
+	dispatcher.register_method("set_editor_send_images", _set_editor_send_images)
 	dispatcher.register_method("go_back_to_before_step", _go_back_to_before_step)
 	dispatcher.register_method("post_message_to_other_ais", _post_message_to_other_ais)
 	dispatcher.register_method("rename_ai", _rename_ai)
@@ -59,6 +61,7 @@ func _describe_connections() -> Array:
 			"ai_client": connection["ai_client"],
 			"mode": connection["mode"],
 			"server_mode": connection["server_mode"],
+			"send_images": connection["send_images"],
 			"tools_allowed_for_session": connection["tools_allowed"].keys(),
 		})
 	return descriptions
@@ -77,6 +80,21 @@ func _set_editor_permission_mode(params: Dictionary) -> Variant:
 	else:
 		_context.session.set_mode_for_everyone(mode)
 	return {"editor_mode": mode}
+
+
+## The MCP server asks this before it sends a picture, to see if the person turned pictures off.
+func _get_connection_settings(params: Dictionary) -> Dictionary:
+	var caller: Dictionary = params.get("_caller", {}) if params.get("_caller") is Dictionary else {}
+	return {"send_images": _context.session.get_send_images(int(caller.get("connection_id", -1)))}
+
+
+## The "Images" checkbox of the panel, as a request (used by the tests).
+func _set_editor_send_images(params: Dictionary) -> Variant:
+	var connection_id := int(params.get("connection_id", -1))
+	if not _context.session.connections.has(connection_id):
+		return WingmanError.new("UNKNOWN_CONNECTION", "No AI with connection id %d is connected." % connection_id, "get_session_state lists the connected AIs.")
+	_context.session.set_connection_send_images(connection_id, bool(params.get("send_images", true)))
+	return {"send_images": bool(params.get("send_images", true))}
 
 
 ## What the person does by clicking an AI's name in the panel.
