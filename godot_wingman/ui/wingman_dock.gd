@@ -101,7 +101,7 @@ func _build_sidebar() -> Control:
 	connect_button.text = "Connect AI apps"
 	connect_button.icon = _icon("Add")
 	connect_button.flat = true
-	connect_button.tooltip_text = "Add Godot Wingman to Claude, Codex, Cursor, Gemini CLI, Windsurf or VS Code."
+	connect_button.tooltip_text = "Add Godot Wingman to Claude, Codex, Cursor, Gemini CLI, Windsurf, Antigravity, Kimi Code, Qwen Code or VS Code."
 	connect_button.pressed.connect(_open_ai_apps_dialog)
 	title_row.add_child(connect_button)
 	title_row.add_child(_build_settings_menu())

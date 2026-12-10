@@ -32,6 +32,10 @@ const DOWNLOAD_PAGES := {
 	"cursor": "https://cursor.com/download",
 	"gemini-cli": "https://github.com/google-gemini/gemini-cli",
 	"windsurf": "https://windsurf.com/download",
+	# Pages of the apps' own documentation (the pages the setup code was checked against).
+	"antigravity": "https://antigravity.google/docs/mcp",
+	"kimi-code": "https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp",
+	"qwen-code": "https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/",
 	"vscode": "https://code.visualstudio.com/download",
 }
 
