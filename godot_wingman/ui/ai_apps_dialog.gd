@@ -35,6 +35,8 @@ const DOWNLOAD_PAGES := {
 	"antigravity": "https://antigravity.google/docs/mcp",
 	"kimi-code": "https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp",
 	"qwen-code": "https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/",
+	"grok-build": "https://docs.grok.com/build/features/mcp-servers",
+	"hermes": "https://hermesagent.com/docs/getting-started/installation",
 	"vscode": "https://code.visualstudio.com/download",
 }
 
