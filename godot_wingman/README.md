@@ -7,7 +7,7 @@ The other half is a small program that your AI app starts (an MCP server). The a
 ## Getting started
 
 1. Enable the plugin: Project > Project Settings > Plugins > Godot Wingman.
-2. Open the **Godot Wingman** panel at the bottom of the editor and click **Connect AI apps**.
+2. Open the **Godot Wingman** panel (a tab next to the Inspector on the right), go to its **Connections** tab and click **Connect AI apps**.
 3. If the program is not installed yet, the window shows a one-line installer. Run it, then click **Check again**.
 4. Click **Connect** next to your AI app and restart that app.
 
