@@ -44,6 +44,12 @@ const WingmanSession := preload("session/wingman_session.gd")
 const WingmanDock := preload("ui/wingman_dock.gd")
 const TelemetryConsent := preload("ui/telemetry_consent.gd")
 
+## Version of the messages between the server and this addon, see BRIDGE_PROTOCOL_VERSION in
+## server/src/product.ts (keep them equal). Changes only when messages stop being compatible.
+const BRIDGE_PROTOCOL_VERSION := 1
+## Optional features of this addon that a server may rely on.
+const BRIDGE_CAPABILITIES: Array[String] = ["editor_tools", "chat_messages"]
+
 const TOKEN_BYTE_COUNT := 24
 ## Created in the project's .godot folder once the panel has been brought to the front.
 ## Godot keeps the dock layout per project, so the tab is hidden again in every new project.
@@ -238,6 +244,8 @@ func _collect_editor_information(addon_version: String) -> Dictionary:
 		"godot_version": Engine.get_version_info().string,
 		"godot_executable": OS.get_executable_path(),
 		"addon_version": addon_version,
+		"bridge_protocol": BRIDGE_PROTOCOL_VERSION,
+		"capabilities": BRIDGE_CAPABILITIES,
 		"headless": DisplayServer.get_name() == "headless",
 		"started_at_unix": int(Time.get_unix_time_from_system()),
 	}
