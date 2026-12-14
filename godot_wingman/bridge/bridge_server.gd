@@ -160,7 +160,7 @@ func _handle_message(client: ClientConnection, message_text: String) -> void:
 
 
 func _handle_hello(client: ClientConnection, message: Dictionary) -> void:
-	if message.get("type") != "hello" or String(message.get("token", "")) != _token:
+	if message.get("type") != "hello" or not _token_matches(String(message.get("token", ""))):
 		_send(client, {"type": "hello_rejected", "reason": "Missing or wrong token."})
 		client.socket.close(UNAUTHORIZED_CLOSE_CODE, "Unauthorized")
 		return
@@ -214,3 +214,13 @@ static func escape_control_characters(json_text: String) -> String:
 		if json_text.contains(control_character):
 			json_text = json_text.replace(control_character, "\\u%04x" % character_code)
 	return json_text
+
+## Compares the token without stopping at the first difference, so the time it takes
+## does not tell a program on this computer how much of a guess was right.
+func _token_matches(given_token: String) -> bool:
+	var expected_bytes := _token.to_utf8_buffer()
+	var given_bytes := given_token.to_utf8_buffer()
+	var difference := expected_bytes.size() ^ given_bytes.size()
+	for index in range(mini(expected_bytes.size(), given_bytes.size())):
+		difference |= expected_bytes[index] ^ given_bytes[index]
+	return difference == 0
