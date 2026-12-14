@@ -47,6 +47,9 @@ const ACTIVITY_LOG_PATH := DATA_DIRECTORY + "/activity.log"
 ## The chat, kept between editor sessions. Godot never exports the .godot folder's own
 ## files, so the chat does not end up in the game.
 const CHAT_PATH := DATA_DIRECTORY + "/chat.json"
+## Messages that no longer fit in chat.json (it keeps the newest MAXIMUM_MESSAGES) are
+## appended here, one JSON object per line, and never deleted by the addon.
+const CHAT_HISTORY_PATH := DATA_DIRECTORY + "/chat-history.jsonl"
 const MAXIMUM_ACTIVITY_ENTRIES := 300
 const MAXIMUM_RESULT_LENGTH := 300
 const MAXIMUM_MESSAGES := 200
@@ -488,7 +491,7 @@ func _add_message(fields: Dictionary) -> Dictionary:
 	_next_message_id += 1
 	messages.append(message)
 	while messages.size() > MAXIMUM_MESSAGES:
-		messages.pop_front()
+		_archive_message(messages.pop_front())
 	_plan_chat_save()
 	messages_changed.emit()
 	return message
@@ -499,6 +502,18 @@ func _plan_chat_save() -> void:
 	if not _is_chat_save_planned:
 		_is_chat_save_planned = true
 		_save_chat.call_deferred()
+
+
+## Keeps a message that left the visible chat. Chats are only ever deleted by the person.
+func _archive_message(message: Dictionary) -> void:
+	var history_file := FileAccess.open(CHAT_HISTORY_PATH, FileAccess.READ_WRITE)
+	if history_file == null:
+		history_file = FileAccess.open(CHAT_HISTORY_PATH, FileAccess.WRITE)
+	if history_file == null:
+		return
+	history_file.seek_end()
+	history_file.store_line(JSON.stringify(message))
+	history_file.close()
 
 
 func _save_chat() -> void:
@@ -542,7 +557,7 @@ func _load_chat() -> void:
 		message["is_event"] = bool(message.get("is_event", false))
 		messages.append(message)
 	while messages.size() > MAXIMUM_MESSAGES:
-		messages.pop_front()
+		_archive_message(messages.pop_front())
 	_next_message_id = maxi(int(saved.get("next_message_id", 1)), 1)
 	for message in messages:
 		_next_message_id = maxi(_next_message_id, int(message["id"]) + 1)
