@@ -21,6 +21,21 @@ const ENVIRONMENT_PRESETS := {
 	"overcast": {"sky_top": Color(0.55, 0.58, 0.62), "sky_horizon": Color(0.7, 0.72, 0.75), "ground": Color(0.3, 0.3, 0.3), "sun_color": Color(0.9, 0.92, 0.95), "sun_energy": 0.35, "sun_rotation": Vector3(-70, 0, 0), "ambient_energy": 1.2},
 }
 
+## Ready-made particle effects. Velocity is [min, max] in meters per second (2D: times 100 pixels),
+## gravity in meters per second squared, scale [min, max].
+const PARTICLE_EFFECTS := {
+	"fire": {"color": Color(1.0, 0.55, 0.15), "amount": 40, "lifetime": 0.9, "direction": Vector3(0, 1, 0), "spread": 18.0, "velocity": Vector2(0.8, 1.6), "gravity": Vector3(0, 0.5, 0), "scale": Vector2(0.6, 1.2), "quad_size": 0.5},
+	"smoke": {"color": Color(0.55, 0.55, 0.55, 0.7), "amount": 24, "lifetime": 3.0, "direction": Vector3(0, 1, 0), "spread": 15.0, "velocity": Vector2(0.4, 0.9), "gravity": Vector3(0, 0.2, 0), "scale": Vector2(1.0, 2.2), "quad_size": 0.8},
+	"sparks": {"color": Color(1.0, 0.85, 0.35), "amount": 30, "lifetime": 0.7, "direction": Vector3(0, 1, 0), "spread": 60.0, "velocity": Vector2(2.0, 4.5), "gravity": Vector3(0, -9.8, 0), "scale": Vector2(0.15, 0.3), "quad_size": 0.3},
+	"rain": {"color": Color(0.6, 0.75, 1.0, 0.7), "amount": 400, "lifetime": 1.2, "direction": Vector3(0, -1, 0), "spread": 3.0, "velocity": Vector2(8.0, 10.0), "gravity": Vector3(0, -2, 0), "scale": Vector2(0.1, 0.2), "quad_size": 0.2, "box_extents": Vector3(8, 0.1, 8)},
+	"snow": {"color": Color(1, 1, 1, 0.9), "amount": 200, "lifetime": 6.0, "direction": Vector3(0, -1, 0), "spread": 20.0, "velocity": Vector2(0.3, 0.8), "gravity": Vector3(0, -0.3, 0), "scale": Vector2(0.2, 0.5), "quad_size": 0.25, "box_extents": Vector3(8, 0.1, 8)},
+	"dust": {"color": Color(0.75, 0.65, 0.5, 0.5), "amount": 16, "lifetime": 1.5, "direction": Vector3(0, 1, 0), "spread": 90.0, "velocity": Vector2(0.2, 0.7), "gravity": Vector3(0, 0, 0), "scale": Vector2(0.5, 1.2), "quad_size": 0.5},
+	"explosion": {"color": Color(1.0, 0.5, 0.1), "amount": 60, "lifetime": 1.0, "direction": Vector3(0, 1, 0), "spread": 180.0, "velocity": Vector2(3.0, 7.0), "gravity": Vector3(0, -1.0, 0), "scale": Vector2(0.8, 1.8), "quad_size": 0.6, "one_shot": true, "explosiveness": 1.0},
+}
+
+## One call may not fill more cells than this (a typo like 100000 would freeze the editor).
+const MAXIMUM_GRIDMAP_CELLS := 20000
+
 var _context: RefCounted
 
 
@@ -34,6 +49,10 @@ func register_methods(dispatcher: RefCounted) -> void:
 	dispatcher.register_method("generate_collision", _generate_collision)
 	dispatcher.register_method("get_bounds", _get_bounds)
 	dispatcher.register_method("look_at", _look_at)
+	dispatcher.register_method("add_particles", _add_particles)
+	dispatcher.register_method("bake_navigation", _bake_navigation)
+	dispatcher.register_method("setup_camera", _setup_camera)
+	dispatcher.register_method("add_gridmap", _add_gridmap)
 
 
 ## A primitive mesh (box, sphere...) with a color or material, optionally inside a
@@ -355,6 +374,336 @@ func _look_at(params: Dictionary) -> Variant:
 		"rotation_degrees": _vector_to_array(node_3d.rotation_degrees),
 		"distance_to_target": snappedf(new_position.distance_to(target_point), 0.001),
 	}
+
+
+## A ready-made particle effect (fire, smoke, sparks, rain, snow, dust, explosion) as a
+## GPUParticles3D or GPUParticles2D with a ParticleProcessMaterial. One undo step.
+func _add_particles(params: Dictionary) -> Variant:
+	var scene_root: Node = _context.get_edited_scene_root()
+	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	if parent is WingmanError:
+		return parent
+	var effect_name := String(params.get("effect", "fire"))
+	if not PARTICLE_EFFECTS.has(effect_name):
+		return WingmanError.new("INVALID_EFFECT", "Unknown effect '%s'." % effect_name, "Use one of: %s." % ", ".join(PARTICLE_EFFECTS.keys()))
+	var effect: Dictionary = PARTICLE_EFFECTS[effect_name]
+	var dimension := String(params.get("dimension", ""))
+	if dimension == "":
+		dimension = "3d" if (parent is Node3D) else "2d"
+	if dimension != "2d" and dimension != "3d":
+		return WingmanError.new("INVALID_DIMENSION", "dimension must be \"2d\" or \"3d\".")
+
+	var color: Color = effect["color"]
+	if params.has("color"):
+		var color_conversion := ValueCodec.from_json_value(params["color"], TYPE_COLOR)
+		if not color_conversion["ok"]:
+			return WingmanError.new("INVALID_COLOR", String(color_conversion["error"]))
+		color = color_conversion["value"]
+
+	var gradient := Gradient.new()
+	gradient.set_color(0, color)
+	var faded_color := color
+	faded_color.a = 0.0
+	gradient.set_color(1, faded_color)
+	var gradient_texture := GradientTexture1D.new()
+	gradient_texture.gradient = gradient
+
+	var process_material := ParticleProcessMaterial.new()
+	var is_2d := dimension == "2d"
+	# 2D works in pixels and Y points down; 3D works in meters and Y points up.
+	var length_scale := 100.0 if is_2d else 1.0
+	var direction: Vector3 = effect["direction"]
+	if is_2d:
+		direction = Vector3(direction.x, -direction.y, 0)
+	process_material.direction = direction
+	process_material.spread = effect["spread"]
+	process_material.initial_velocity_min = float(effect["velocity"].x) * length_scale
+	process_material.initial_velocity_max = float(effect["velocity"].y) * length_scale
+	var gravity: Vector3 = effect["gravity"] * length_scale
+	if is_2d:
+		gravity = Vector3(gravity.x, -gravity.y, 0)
+	process_material.gravity = gravity
+	process_material.scale_min = float(effect["scale"].x)
+	process_material.scale_max = float(effect["scale"].y)
+	process_material.color_ramp = gradient_texture
+	if effect.has("box_extents"):
+		process_material.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		var extents: Vector3 = effect["box_extents"] * length_scale
+		process_material.emission_box_extents = Vector3(extents.x, extents.y, 0.0 if is_2d else extents.z)
+
+	var particles: Node
+	if is_2d:
+		var particles_2d := GPUParticles2D.new()
+		particles_2d.process_material = process_material
+		particles_2d.texture = _make_particle_texture()
+		particles = particles_2d
+	else:
+		var particles_3d := GPUParticles3D.new()
+		particles_3d.process_material = process_material
+		var quad := QuadMesh.new()
+		quad.size = Vector2.ONE * float(effect["quad_size"])
+		var draw_material := StandardMaterial3D.new()
+		draw_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		draw_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		draw_material.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+		draw_material.vertex_color_use_as_albedo = true
+		draw_material.albedo_texture = _make_particle_texture()
+		draw_material.particles_anim_h_frames = 1
+		draw_material.particles_anim_v_frames = 1
+		quad.material = draw_material
+		particles_3d.draw_pass_1 = quad
+		particles = particles_3d
+	particles.set("amount", int(params.get("amount", effect["amount"])))
+	particles.set("lifetime", float(params.get("lifetime", effect["lifetime"])))
+	particles.set("one_shot", bool(params.get("one_shot", effect.get("one_shot", false))))
+	if effect.has("explosiveness"):
+		particles.set("explosiveness", float(effect["explosiveness"]))
+	particles.set("emitting", bool(params.get("emitting", true)))
+	particles.name = String(params.get("name", effect_name.capitalize().replace(" ", "")))
+
+	if params.has("position"):
+		var conversion := ValueCodec.from_json_value(params["position"], TYPE_VECTOR2 if is_2d else TYPE_VECTOR3)
+		if not conversion["ok"]:
+			particles.free()
+			return WingmanError.new("INVALID_POSITION", String(conversion["error"]))
+		particles.set("position", conversion["value"])
+
+	_add_nodes_with_undo(parent, particles, [particles] as Array[Node], "Add %s particles" % effect_name)
+	var result := {"added": _context.describe_node_path(particles), "class": particles.get_class(), "effect": effect_name}
+	if is_2d and parent is Node3D:
+		result["warning"] = "The parent is a 3D node; 2D nodes are only drawn under a CanvasItem or a CanvasLayer."
+	if not is_2d and (parent is Node2D or parent is Control):
+		result["warning"] = "The parent is a 2D node; 3D nodes are only drawn under a Node3D (or a SubViewport)."
+	return result
+
+
+## A soft round dot, white in the middle and clear at the edge, drawn once for every particle.
+func _make_particle_texture() -> Texture2D:
+	var gradient := Gradient.new()
+	gradient.set_color(0, Color.WHITE)
+	gradient.set_color(1, Color(1, 1, 1, 0))
+	var texture := GradientTexture2D.new()
+	texture.gradient = gradient
+	texture.fill = GradientTexture2D.FILL_RADIAL
+	texture.fill_from = Vector2(0.5, 0.5)
+	texture.fill_to = Vector2(1.0, 0.5)
+	texture.width = 32
+	texture.height = 32
+	return texture
+
+
+## Bakes the navigation mesh (3D) or polygon (2D) of a NavigationRegion from the geometry
+## under it, so AI characters can find their way. Creates the resource when it is missing.
+func _bake_navigation(params: Dictionary) -> Variant:
+	var region: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	if region is WingmanError:
+		return region
+	if region is NavigationRegion3D:
+		var region_3d: NavigationRegion3D = region
+		var navigation_mesh: NavigationMesh = region_3d.navigation_mesh
+		var created_resource := navigation_mesh == null
+		if created_resource:
+			navigation_mesh = NavigationMesh.new()
+		if params.has("agent_radius"):
+			navigation_mesh.agent_radius = float(params["agent_radius"])
+		if params.has("agent_height"):
+			navigation_mesh.agent_height = float(params["agent_height"])
+		if params.has("cell_size"):
+			navigation_mesh.cell_size = float(params["cell_size"])
+			navigation_mesh.cell_height = float(params["cell_size"]) / 2.0
+		region_3d.navigation_mesh = navigation_mesh
+		region_3d.bake_navigation_mesh(false)
+		var polygon_count := navigation_mesh.get_polygon_count()
+		var result_3d := {"baked": _context.describe_node_path(region_3d), "kind": "3d", "polygons": polygon_count, "vertices": navigation_mesh.get_vertices().size(), "created_resource": created_resource}
+		if polygon_count == 0:
+			result_3d["warning"] = "Nothing was baked: no mesh or collision shape under the region matches geometry_parsed_geometry_type / collision mask. Add floor meshes or collision under the region."
+		return result_3d
+	if region is NavigationRegion2D:
+		var region_2d: NavigationRegion2D = region
+		var navigation_polygon: NavigationPolygon = region_2d.navigation_polygon
+		var created_polygon := navigation_polygon == null
+		if created_polygon:
+			navigation_polygon = NavigationPolygon.new()
+			# An outline to bake inside: given as "outline" [[x, y], ...] in the region's pixels.
+			if params.get("outline") is Array:
+				var outline := PackedVector2Array()
+				for point: Variant in params["outline"]:
+					var conversion := ValueCodec.from_json_value(point, TYPE_VECTOR2)
+					if not conversion["ok"]:
+						return WingmanError.new("INVALID_OUTLINE", String(conversion["error"]))
+					outline.append(conversion["value"])
+				navigation_polygon.add_outline(outline)
+		if params.has("agent_radius"):
+			navigation_polygon.agent_radius = float(params["agent_radius"])
+		region_2d.navigation_polygon = navigation_polygon
+		region_2d.bake_navigation_polygon(false)
+		var result_2d := {"baked": _context.describe_node_path(region_2d), "kind": "2d", "polygons": navigation_polygon.get_polygon_count(), "vertices": navigation_polygon.get_vertices().size(), "created_resource": created_polygon}
+		if navigation_polygon.get_polygon_count() == 0:
+			result_2d["warning"] = "Nothing was baked. Give an \"outline\" of the walkable area, or put TileMap layers / collision polygons under the region."
+		return result_2d
+	return WingmanError.new("NOT_A_NAVIGATION_REGION", "%s is not a NavigationRegion3D or NavigationRegion2D." % _context.describe_node_path(region), "Add a NavigationRegion3D (or 2D) with add_node first, put the floor under it, then bake.")
+
+
+## A camera with a ready-made behavior. 2D: follow (smooth, follows its parent) or fixed.
+## 3D: third_person (a spring arm behind the parent), top_down or side_view.
+func _setup_camera(params: Dictionary) -> Variant:
+	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	if parent is WingmanError:
+		return parent
+	var is_3d := parent is Node3D
+	var default_preset := "third_person" if is_3d else "follow"
+	var preset := String(params.get("preset", default_preset))
+	var camera_name := String(params.get("name", "Camera"))
+	var top_node: Node
+	var created_nodes: Array[Node] = []
+	var result := {"preset": preset}
+	if preset == "follow" or preset == "fixed":
+		if is_3d:
+			return WingmanError.new("PRESET_NEEDS_2D", "The preset %s is for 2D scenes; the parent %s is a 3D node." % [preset, parent.name], "For 3D use third_person, top_down or side_view.")
+		var camera_2d := Camera2D.new()
+		camera_2d.name = camera_name
+		camera_2d.position_smoothing_enabled = preset == "follow"
+		camera_2d.position_smoothing_speed = float(params.get("smoothing", 6.0))
+		if params.has("zoom"):
+			camera_2d.zoom = Vector2.ONE * float(params["zoom"])
+		if params.get("limits") is Array and (params["limits"] as Array).size() == 4:
+			var limits: Array = params["limits"]
+			camera_2d.limit_left = int(limits[0])
+			camera_2d.limit_top = int(limits[1])
+			camera_2d.limit_right = int(limits[2])
+			camera_2d.limit_bottom = int(limits[3])
+		top_node = camera_2d
+		created_nodes = [camera_2d]
+	elif preset == "third_person" or preset == "top_down" or preset == "side_view":
+		if not is_3d:
+			return WingmanError.new("PRESET_NEEDS_3D", "The preset %s is for 3D scenes; the parent %s is not a 3D node." % [preset, parent.name], "For 2D use follow or fixed.")
+		var distance := float(params.get("distance", 5.0 if preset == "third_person" else 10.0))
+		var camera_3d := Camera3D.new()
+		camera_3d.fov = float(params.get("fov", 75.0))
+		if preset == "third_person":
+			var arm := SpringArm3D.new()
+			arm.name = camera_name + "Arm"
+			arm.spring_length = distance
+			arm.position = Vector3(0, float(params.get("height", 1.6)), 0)
+			arm.rotation_degrees = Vector3(-15, 0, 0)
+			camera_3d.name = camera_name
+			arm.add_child(camera_3d)
+			top_node = arm
+			created_nodes = [arm, camera_3d]
+			result["note"] = "The arm turns with the parent. To let the player turn the camera, rotate the arm from a script."
+		else:
+			camera_3d.name = camera_name
+			if preset == "top_down":
+				camera_3d.position = Vector3(0, distance, 0)
+				camera_3d.rotation_degrees = Vector3(-90, 0, 0)
+			else:
+				camera_3d.position = Vector3(0, float(params.get("height", 1.0)), distance)
+			top_node = camera_3d
+			created_nodes = [camera_3d]
+	else:
+		return WingmanError.new("INVALID_PRESET", "Unknown camera preset '%s'." % preset, "2D: follow, fixed. 3D: third_person, top_down, side_view.")
+	_add_nodes_with_undo(parent, top_node, created_nodes, "Add %s camera" % preset)
+	var camera_node: Node = created_nodes[created_nodes.size() - 1]
+	camera_node.set("enabled" if camera_node is Camera2D else "current", true)
+	result["added"] = _context.describe_node_path(camera_node)
+	result["class"] = camera_node.get_class()
+	return result
+
+
+## A GridMap with a small MeshLibrary made from colored primitive meshes, filled with cells.
+## Items come from "items", cells from "fills" (boxes of cells) and "cells" (single cells).
+func _add_gridmap(params: Dictionary) -> Variant:
+	var scene_root: Node = _context.get_edited_scene_root()
+	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	if parent is WingmanError:
+		return parent
+	var cell_conversion := ValueCodec.from_json_value(params.get("cell_size", [2, 2, 2]), TYPE_VECTOR3)
+	if not cell_conversion["ok"]:
+		return WingmanError.new("INVALID_CELL_SIZE", String(cell_conversion["error"]))
+	var cell_size: Vector3 = cell_conversion["value"]
+	var item_definitions: Array = params.get("items", [{"name": "Block", "shape": "box", "color": "#8a8a8a"}])
+	if item_definitions.is_empty():
+		return WingmanError.new("NO_ITEMS", "items must hold at least one item.")
+	var library := MeshLibrary.new()
+	var item_names: Array[String] = []
+	for item_index in item_definitions.size():
+		var definition: Variant = item_definitions[item_index]
+		if not definition is Dictionary:
+			return WingmanError.new("INVALID_ITEM", "Item %d must be an object like {\"name\": \"Wall\", \"shape\": \"box\", \"color\": \"#888888\"}." % item_index)
+		var shape_name := String(definition.get("shape", "box"))
+		if not MESH_TYPES.has(shape_name):
+			return WingmanError.new("INVALID_SHAPE", "Unknown mesh shape '%s'." % shape_name, "Use one of: %s." % ", ".join(MESH_TYPES.keys()))
+		var mesh: PrimitiveMesh = ClassDB.instantiate(MESH_TYPES[shape_name])
+		_apply_mesh_size(mesh, shape_name, cell_size)
+		if definition.has("color"):
+			var color_conversion := ValueCodec.from_json_value(definition["color"], TYPE_COLOR)
+			if not color_conversion["ok"]:
+				return WingmanError.new("INVALID_COLOR", String(color_conversion["error"]))
+			var material := StandardMaterial3D.new()
+			material.albedo_color = color_conversion["value"]
+			mesh.material = material
+		library.create_item(item_index)
+		library.set_item_name(item_index, String(definition.get("name", "Item%d" % item_index)))
+		library.set_item_mesh(item_index, mesh)
+		if bool(definition.get("collision", true)):
+			var collision_shape := BoxShape3D.new()
+			collision_shape.size = cell_size
+			library.set_item_shapes(item_index, [collision_shape, Transform3D.IDENTITY])
+		item_names.append(library.get_item_name(item_index))
+
+	var gridmap := GridMap.new()
+	gridmap.name = String(params.get("name", "GridMap"))
+	gridmap.mesh_library = library
+	gridmap.cell_size = cell_size
+	var cell_count := 0
+	for fill: Variant in params.get("fills", []):
+		if not fill is Dictionary:
+			gridmap.free()
+			return WingmanError.new("INVALID_FILL", "Each fill must be {\"from\": [x, y, z], \"to\": [x, y, z], \"item\": 0}.")
+		var from_conversion := ValueCodec.from_json_value(fill.get("from"), TYPE_VECTOR3I)
+		var to_conversion := ValueCodec.from_json_value(fill.get("to"), TYPE_VECTOR3I)
+		if not from_conversion["ok"] or not to_conversion["ok"]:
+			gridmap.free()
+			return WingmanError.new("INVALID_FILL", "from and to must be [x, y, z] whole numbers.")
+		var item := int(fill.get("item", 0))
+		if item < 0 or item >= item_names.size():
+			gridmap.free()
+			return WingmanError.new("INVALID_ITEM", "Item %d does not exist; there are %d items (0 to %d)." % [item, item_names.size(), item_names.size() - 1])
+		var from_cell: Vector3i = from_conversion["value"]
+		var to_cell: Vector3i = to_conversion["value"]
+		for x in range(mini(from_cell.x, to_cell.x), maxi(from_cell.x, to_cell.x) + 1):
+			for y in range(mini(from_cell.y, to_cell.y), maxi(from_cell.y, to_cell.y) + 1):
+				for z in range(mini(from_cell.z, to_cell.z), maxi(from_cell.z, to_cell.z) + 1):
+					gridmap.set_cell_item(Vector3i(x, y, z), item)
+					cell_count += 1
+					if cell_count > MAXIMUM_GRIDMAP_CELLS:
+						gridmap.free()
+						return WingmanError.new("TOO_MANY_CELLS", "More than %d cells in one call." % MAXIMUM_GRIDMAP_CELLS, "Split the work in several calls or use smaller fills.")
+	for cell: Variant in params.get("cells", []):
+		if not cell is Dictionary:
+			gridmap.free()
+			return WingmanError.new("INVALID_CELL", "Each cell must be {\"position\": [x, y, z], \"item\": 0, \"orientation\": 0}.")
+		var position_conversion := ValueCodec.from_json_value(cell.get("position"), TYPE_VECTOR3I)
+		if not position_conversion["ok"]:
+			gridmap.free()
+			return WingmanError.new("INVALID_CELL", "position must be [x, y, z] whole numbers.")
+		var cell_item := int(cell.get("item", 0))
+		if cell_item < 0 or cell_item >= item_names.size():
+			gridmap.free()
+			return WingmanError.new("INVALID_ITEM", "Item %d does not exist; there are %d items (0 to %d)." % [cell_item, item_names.size(), item_names.size() - 1])
+		gridmap.set_cell_item(position_conversion["value"], cell_item, int(cell.get("orientation", 0)))
+		cell_count += 1
+	if params.has("position"):
+		var position_value := ValueCodec.from_json_value(params["position"], TYPE_VECTOR3)
+		if not position_value["ok"]:
+			gridmap.free()
+			return WingmanError.new("INVALID_POSITION", String(position_value["error"]))
+		gridmap.position = position_value["value"]
+	_add_nodes_with_undo(parent, gridmap, [gridmap] as Array[Node], "Add GridMap")
+	var result := {"added": _context.describe_node_path(gridmap), "class": "GridMap", "items": item_names, "cells": cell_count, "used_cells": gridmap.get_used_cells().size()}
+	if not parent is Node3D:
+		result["warning"] = "The parent is not a 3D node; a GridMap is only drawn under a Node3D."
+	return result
 
 
 func _apply_mesh_size(mesh: PrimitiveMesh, shape_name: String, size: Vector3) -> void:

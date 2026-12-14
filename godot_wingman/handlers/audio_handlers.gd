@@ -5,7 +5,7 @@ extends RefCounted
 ## 3D model scale...
 ##
 ## Bus changes are saved to the project's bus layout file right away (the Audio panel
-## at the bottom of the editor shows them), but they are not part of the undo history.
+## in the editor shows them), but they are not part of the undo history.
 
 const WingmanError := preload("../utils/wingman_error.gd")
 const ValueCodec := preload("../utils/value_codec.gd")
