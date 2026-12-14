@@ -2,18 +2,21 @@
 extends VBoxContainer
 ## The Chat tab of the Godot Wingman panel: the person talks to the connected AIs.
 ##
-## Top: who the message goes to, every AI or one of them, with the number of unread
-## answers. Middle: the conversation as message bubbles, the person's on the right,
-## with who wrote to whom, when, and whether the AI has read it. AI answers are shown
-## as formatted Markdown, code blocks with a Copy button. Bottom: whether the AI gets
-## the message right away (it is listening, wait_for_person_message) or with its next
-## step, then the attachments and the text field.
+## Who the conversation is with (every AI or one of them) is chosen by the strip above
+## this view in the panel (ui/wingman_dock.gd). Here: the conversation as message
+## bubbles, the person's on the right, with who wrote to whom, when, and whether the AI
+## has read it. AI answers are shown as formatted Markdown, code blocks with a Copy
+## button. Bottom: whether the AI gets the message right away (it is listening,
+## wait_for_person_message) or with its next step, then the attachments and the text
+## field.
 ##
 ## Attachments: project files and folders, selected nodes, a screenshot of the editor,
 ## files from this computer. Files and nodes can be dragged in from the FileSystem and
 ## Scene docks.
 
 signal unread_count_changed(unread_count: int)
+## The conversation shown changed, by a click in the strip or because an AI left.
+signal conversation_changed(conversation_id: int)
 
 const WingmanSession := preload("../session/wingman_session.gd")
 const NoticeBoard := preload("../session/notice_board.gd")
@@ -35,8 +38,6 @@ var _session: RefCounted
 var _editor_scale: float
 var _theme: Theme
 
-var _recipient_row: HBoxContainer
-var _recipient_group := ButtonGroup.new()
 var _thread_scroll: ScrollContainer
 var _thread_list: VBoxContainer
 var _status_label: Label
@@ -60,7 +61,6 @@ func _init(session: RefCounted) -> void:
 	_theme = EditorInterface.get_editor_theme()
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	add_theme_constant_override("separation", int(4 * _editor_scale))
-	_build_recipient_row()
 	_build_thread()
 	_build_composer()
 	_session.messages_changed.connect(refresh)
@@ -75,16 +75,21 @@ func _init(session: RefCounted) -> void:
 
 
 ## Opens the conversation with one AI (its connection id) or with every AI.
-func select_conversation(conversation_id: int) -> void:
+func select_conversation(conversation_id: int, take_focus: bool = true) -> void:
 	_conversation_id = conversation_id
 	refresh()
-	_composer.grab_focus.call_deferred()
+	conversation_changed.emit(conversation_id)
+	if take_focus:
+		_composer.grab_focus.call_deferred()
 
 
-## The "To" buttons. The panel puts them next to its tabs, so they take no row of
-## their own, and shows them while the Chat tab is open.
-func get_recipient_row() -> Control:
-	return _recipient_row
+func get_conversation_id() -> int:
+	return _conversation_id
+
+
+## How many answers in one conversation the person has not seen yet.
+func get_unread_count_for(conversation_id: int) -> int:
+	return _count_unread(conversation_id)
 
 
 func get_unread_count() -> int:
@@ -97,23 +102,15 @@ func get_unread_count() -> int:
 func refresh() -> void:
 	if _conversation_id != WingmanSession.EVERYONE and not _session.connections.has(_conversation_id) and _session.get_conversation(_conversation_id).is_empty():
 		_conversation_id = WingmanSession.EVERYONE
+		conversation_changed.emit(_conversation_id)
 	if is_visible_in_tree():
 		_mark_conversation_seen()
-	_rebuild_recipients()
 	_rebuild_thread()
 	_refresh_status()
 	unread_count_changed.emit(get_unread_count())
 
 
 # --- Building -------------------------------------------------------------------------
-
-func _build_recipient_row() -> void:
-	_recipient_row = HBoxContainer.new()
-	_recipient_row.add_theme_constant_override("separation", int(4 * _editor_scale))
-	_recipient_row.alignment = BoxContainer.ALIGNMENT_END
-	_recipient_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_recipient_row.clip_contents = true
-
 
 func _build_thread() -> void:
 	_thread_scroll = ScrollContainer.new()
@@ -202,31 +199,6 @@ func _build_composer() -> void:
 	_style_send_button()
 	toolbar.add_child(_send_button)
 	_fit_composer_height()
-
-
-func _rebuild_recipients() -> void:
-	for child in _recipient_row.get_children():
-		child.queue_free()
-	var to_label := Label.new()
-	to_label.text = "To"
-	to_label.add_theme_color_override("font_color", _dim_text_color())
-	_recipient_row.add_child(to_label)
-	for conversation_id: int in _get_conversation_ids():
-		var title := "Every AI" if conversation_id == WingmanSession.EVERYONE else _get_name(conversation_id)
-		if conversation_id != WingmanSession.EVERYONE and not _session.connections.has(conversation_id):
-			title += " (left)"
-		var unread_count := _count_unread(conversation_id)
-		if unread_count > 0:
-			title += "  %d" % unread_count
-		var recipient_button := Button.new()
-		recipient_button.text = title
-		recipient_button.toggle_mode = true
-		recipient_button.button_group = _recipient_group
-		recipient_button.button_pressed = conversation_id == _conversation_id
-		recipient_button.focus_mode = Control.FOCUS_NONE
-		_style_recipient_button(recipient_button, unread_count > 0)
-		recipient_button.pressed.connect(select_conversation.bind(conversation_id))
-		_recipient_row.add_child(recipient_button)
 
 
 func _rebuild_thread() -> void:
@@ -741,25 +713,6 @@ func _attachment_icon(attachment: Dictionary) -> Texture2D:
 		"tscn", "scn":
 			return _icon("PackedScene")
 	return _icon("File")
-
-
-func _style_recipient_button(recipient_button: Button, has_unread: bool) -> void:
-	var normal_box := _make_box(Color(0, 0, 0, 0), 4, 6)
-	normal_box.content_margin_top = 3 * _editor_scale
-	normal_box.content_margin_bottom = 3 * _editor_scale
-	var hover_box := normal_box.duplicate()
-	hover_box.bg_color = Color(_color("font_color"), 0.06)
-	var pressed_box := normal_box.duplicate()
-	pressed_box.bg_color = Color(_color("accent_color"), 0.22)
-	recipient_button.add_theme_stylebox_override("normal", normal_box)
-	recipient_button.add_theme_stylebox_override("hover", hover_box)
-	recipient_button.add_theme_stylebox_override("pressed", pressed_box)
-	recipient_button.add_theme_stylebox_override("hover_pressed", pressed_box)
-	recipient_button.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	recipient_button.add_theme_color_override("font_color", _color("accent_color") if has_unread else _dim_text_color())
-	recipient_button.add_theme_color_override("font_hover_color", _color("font_color"))
-	recipient_button.add_theme_color_override("font_pressed_color", _color("font_color"))
-	recipient_button.add_theme_color_override("font_hover_pressed_color", _color("font_color"))
 
 
 func _make_hint(text: String) -> Label:

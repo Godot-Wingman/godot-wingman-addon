@@ -75,6 +75,12 @@ const AI_APP_NAMES := [
 	["cursor", "Cursor"],
 	["antigravity", "Antigravity"],
 	["windsurf", "Windsurf"],
+	["devin", "Devin"],
+	["hermes", "Hermes Agent"],
+	["opencode", "OpenCode"],
+	["kimi", "Kimi Code"],
+	["qwen", "Qwen Code"],
+	["grok", "Grok Build"],
 	["visual studio code", "VS Code"],
 	["vscode", "VS Code"],
 ]
@@ -636,6 +642,7 @@ func _add_entry(client_name: String, tool_name: String, title: String, tool_inpu
 	var entry := {
 		"id": _next_activity_id,
 		"time": Time.get_datetime_string_from_system(false, true),
+		"unix_time": Time.get_unix_time_from_system(),
 		"client": client_name,
 		"connection_id": -1,
 		"tool": tool_name,

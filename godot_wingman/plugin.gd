@@ -42,8 +42,12 @@ const GameDebuggerBridge := preload("bridge/game_debugger_bridge.gd")
 const ExportFilter := preload("bridge/export_filter.gd")
 const WingmanSession := preload("session/wingman_session.gd")
 const WingmanDock := preload("ui/wingman_dock.gd")
+const TelemetryConsent := preload("ui/telemetry_consent.gd")
 
 const TOKEN_BYTE_COUNT := 24
+## Created in the project's .godot folder once the panel has been brought to the front.
+## Godot keeps the dock layout per project, so the tab is hidden again in every new project.
+const PANEL_SHOWN_MARKER_PATH := "res://.godot/godot_wingman/panel_shown"
 ## Name of the temporary autoload that runs inside the game (runtime/game_bridge.gd).
 const GAME_BRIDGE_AUTOLOAD_NAME := "GodotWingmanGameBridge"
 
@@ -112,7 +116,12 @@ func _enter_tree() -> void:
 	scene_changed.connect(_on_scene_changed)
 	if DisplayServer.get_name() != "headless":
 		_dock = WingmanDock.new(_session, context.addon_version)
-		add_control_to_bottom_panel(_dock, "Godot Wingman")
+		# A tab next to the Inspector: the chat is tall and narrow, and the bottom panel is
+		# shared with Output and Debugger.
+		add_control_to_dock(DOCK_SLOT_RIGHT_UL, _dock)
+		# Asked once, after the editor finished opening. "No" until the person says yes.
+		TelemetryConsent.ask_if_needed.call_deferred()
+		_show_panel_the_first_time.call_deferred()
 
 	var registry_information := editor_information.duplicate()
 	registry_information["port"] = _bridge_server.port
@@ -136,6 +145,32 @@ func _build() -> bool:
 	return true
 
 
+## The right dock already holds Inspector, Signals and Groups, so a new tab is hidden behind
+## the arrows of its tab bar. The first time the addon runs in a project, bring the panel to
+## the front so people find it. After that the editor remembers what they chose.
+func _show_panel_the_first_time() -> void:
+	if _dock == null or not is_instance_valid(_dock):
+		return
+	var marker_path := ProjectSettings.globalize_path(PANEL_SHOWN_MARKER_PATH)
+	if FileAccess.file_exists(marker_path):
+		return
+	var tab_page: Node = _dock
+	while tab_page != null and not (tab_page.get_parent() is TabContainer):
+		tab_page = tab_page.get_parent()
+	if tab_page == null:
+		return
+	var tab_container: TabContainer = tab_page.get_parent()
+	var tab_index := tab_container.get_tab_idx_from_control(tab_page as Control)
+	if tab_index < 0:
+		return
+	tab_container.current_tab = tab_index
+	DirAccess.make_dir_recursive_absolute(marker_path.get_base_dir())
+	var marker_file := FileAccess.open(marker_path, FileAccess.WRITE)
+	if marker_file != null:
+		marker_file.store_string("The Godot Wingman panel was brought to the front once.")
+		marker_file.close()
+
+
 func _remove_game_bridge_autoload() -> void:
 	if ProjectSettings.has_setting("autoload/" + GAME_BRIDGE_AUTOLOAD_NAME):
 		remove_autoload_singleton(GAME_BRIDGE_AUTOLOAD_NAME)
@@ -144,8 +179,9 @@ func _remove_game_bridge_autoload() -> void:
 
 func _exit_tree() -> void:
 	_remove_game_bridge_autoload()
+	TelemetryConsent.close_open_question(get_tree())
 	if _dock != null:
-		remove_control_from_bottom_panel(_dock)
+		remove_control_from_docks(_dock)
 		_dock.queue_free()
 		_dock = null
 	if _session != null:
