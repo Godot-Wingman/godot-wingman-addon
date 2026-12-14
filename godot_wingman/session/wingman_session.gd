@@ -10,7 +10,9 @@ extends RefCounted
 ## - In "confirm" mode the person can allow one tool for the rest of the session, for
 ##   that AI only.
 ## - Activity: every change the AI asks for and its result. Shown in the panel and
-##   appended to .godot/godot_wingman/activity.log; nothing leaves the computer.
+##   appended to .godot/godot_wingman/activity.log; nothing leaves the computer. The log keeps
+##   only when, which AI, which tool and how it ended. What the AI sent (a script, a node
+##   name) and what came back stay in the panel's memory and are never written to the log.
 ## - Checkpoints: before each change the project's text files are remembered, so the
 ##   panel can put the project back to how it was before any step.
 ##
@@ -679,6 +681,8 @@ func _append_to_log_file(entry: Dictionary) -> void:
 		return
 	log_file.seek_end()
 	var logged_entry := entry.duplicate()
+	logged_entry.erase("input")
+	logged_entry.erase("result")
 	logged_entry.erase("checkpoint_id")
 	logged_entry.erase("connection_id")
 	logged_entry.erase("started_milliseconds")
