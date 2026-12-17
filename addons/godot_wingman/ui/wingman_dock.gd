@@ -2,38 +2,29 @@
 extends VBoxContainer
 ## The "Godot Wingman" panel: a tab in the right dock, next to the Inspector.
 ##
-## Three tabs:
-## - Chat: a strip with the AIs that worked most recently (at most four, newest first)
-##   and "Everyone". A click on one opens its conversation under the strip
-##   (ui/chat_view.gd); Everyone writes to all AIs at once.
+## Three tabs and a gear:
+## - My apps: the person's own AI apps. A chip per app and "Everyone"; under them the
+##   conversation (ui/chat_view.gd), and the question of an app that waits for a yes.
+## - Wingman AI: the AI built into the panel.
 ## - Changes: every change an AI made, newest first. The project can go back to how it
 ##   was before any of them.
-## - Connections: one card per connected AI with what it is doing and its own permission
-##   mode, then the mode for AIs that connect later and "Connect AI apps". Clicking a
-##   card opens its conversation.
+## The gear opens the settings window (ui/settings_window.gd).
 
-const AiAppsDialog := preload("ai_apps_dialog.gd")
 const ConfirmationPrompt := preload("confirmation_prompt.gd")
 const ChatView := preload("chat_view.gd")
-const TelemetryConsent := preload("telemetry_consent.gd")
+const PanelStyle := preload("panel_style.gd")
+const SettingsWindow := preload("settings_window.gd")
 const WingmanSession := preload("../session/wingman_session.gd")
 
-const MODE_TOOLTIP := "Full access: the AI changes the project freely.\nAsk first: Godot asks you before every change.\nRead-only: the AI can only look.\nIf the AI's own --mode setting is stricter, that one applies."
-const TELEMETRY_MENU_TOOLTIP := "Version, system, Godot version, AI app, and how often each tool ran. Never your project, files, prompts or IP address. See docs/TELEMETRY.md."
-const TELEMETRY_OFF_BY_ENVIRONMENT_TOOLTIP := "Switched off on this computer by the environment variable GODOT_WINGMAN_NO_TELEMETRY or DO_NOT_TRACK. Nothing is sent."
-const TAB_CHAT := 0
-const TAB_CHANGES := 1
-const TAB_CONNECTIONS := 2
+const TAB_MY_APPS := 0
+const TAB_WINGMAN_AI := 1
+const TAB_CHANGES := 2
 const COLUMN_TIME := 0
 const COLUMN_AI := 1
 const COLUMN_CHANGE := 2
 ## The dock is never narrower than this, before the editor scale.
 const MINIMUM_WIDTH := 240
-## Under this width (before the editor scale) the strip shows a colored dot instead of
-## the status badge and leaves out the time, so the names stay readable.
-const COMPACT_STRIP_WIDTH := 420
-const MAXIMUM_STRIP_AIS := 4
-const STRIP_TIME_REFRESH_SECONDS := 30.0
+const AGE_REFRESH_SECONDS := 30.0
 
 var _session: RefCounted
 var _addon_version: String
@@ -43,23 +34,22 @@ var _theme: Theme
 var _version_banner: PanelContainer
 var _version_label: Label
 var _tab_bar: TabBar
-var _chat_page: VBoxContainer
-var _ai_strip: VBoxContainer
-var _strip_rebuild_queued := false
-var _strip_is_compact := false
+var _settings_window: SettingsWindow
+var _apps_page: VBoxContainer
+var _chip_flow: HFlowContainer
+var _chip_rebuild_queued := false
 var _has_default_conversation := false
-var _connections_view: VBoxContainer
-var _ai_card_list: VBoxContainer
-var _no_ai_hint: Label
-var _default_mode_menu: PopupMenu
-var _telemetry_menu_index := -1
+var _empty_state: VBoxContainer
+var _empty_mode_button: OptionButton
+var _approval_card: PanelContainer
+var _approval_title: Label
+var _approval_detail: Label
+var _chat_view: VBoxContainer
+var _wingman_page: VBoxContainer
 var _changes_view: VBoxContainer
 var _activity_tree: Tree
 var _no_changes_hint: Label
 var _go_back_button: Button
-var _chat_view: VBoxContainer
-## connection id -> {"status": Label}, to update cards without rebuilding them.
-var _card_parts: Dictionary = {}
 
 
 func _init(session: RefCounted, addon_version: String) -> void:
@@ -73,30 +63,35 @@ func _init(session: RefCounted, addon_version: String) -> void:
 	custom_minimum_size = Vector2(MINIMUM_WIDTH * _editor_scale, 0)
 	add_theme_constant_override("separation", int(4 * _editor_scale))
 	_build_version_banner()
-	_build_tab_bar()
-	add_child(_build_chat_page())
+	_build_tab_row()
+	add_child(_build_apps_page())
+	add_child(_build_wingman_page())
 	add_child(_build_changes_view())
-	add_child(_build_connections_view())
-	# "4 min" in the strip needs to grow without any other event.
+	_settings_window = SettingsWindow.new(_session, addon_version)
+	_settings_window.visible = false
+	add_child(_settings_window)
+	# The ages in the chips' tooltips grow without any other event.
 	var age_timer := Timer.new()
-	age_timer.wait_time = STRIP_TIME_REFRESH_SECONDS
+	age_timer.wait_time = AGE_REFRESH_SECONDS
 	age_timer.autostart = true
-	age_timer.timeout.connect(_queue_strip_rebuild)
+	age_timer.timeout.connect(_queue_chip_rebuild)
 	add_child(age_timer)
 	_session.activity_changed.connect(_refresh_activity)
-	_session.activity_changed.connect(_queue_strip_rebuild)
-	_session.connections_changed.connect(_rebuild_ai_cards)
-	_session.connections_changed.connect(_queue_strip_rebuild)
-	_session.messages_changed.connect(_queue_strip_rebuild)
+	_session.activity_changed.connect(_queue_chip_rebuild)
+	_session.connections_changed.connect(_on_connections_changed)
+	_session.messages_changed.connect(_queue_chip_rebuild)
 	_session.settings_changed.connect(_refresh_default_mode)
-	_session.listening_changed.connect(_refresh_ai_card_status)
-	_session.listening_changed.connect(_queue_strip_rebuild)
-	_rebuild_ai_cards()
+	_session.listening_changed.connect(_queue_chip_rebuild)
 	_refresh_default_mode()
 	_refresh_activity()
-	_rebuild_ai_strip()
-	_show_tab(TAB_CHAT)
+	_refresh_version_banner()
+	_rebuild_chips()
+	_show_tab(TAB_MY_APPS)
 
+
+func _on_connections_changed() -> void:
+	_queue_chip_rebuild()
+	_refresh_version_banner()
 
 
 # --- Building -------------------------------------------------------------------------
@@ -112,292 +107,248 @@ func _build_version_banner() -> void:
 	add_child(_version_banner)
 
 
-func _build_connections_view() -> Control:
-	_connections_view = VBoxContainer.new()
-	_connections_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_connections_view.add_theme_constant_override("separation", int(6 * _editor_scale))
-
-	var title_row := HBoxContainer.new()
-	_connections_view.add_child(title_row)
-	var title := Label.new()
-	title.text = "AI assistants"
-	title.tooltip_text = "Godot Wingman %s" % _addon_version
-	title.mouse_filter = Control.MOUSE_FILTER_PASS
-	title.add_theme_font_override("font", _theme.get_font("bold", "EditorFonts"))
-	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	title_row.add_child(title)
-	var connect_button := Button.new()
-	connect_button.text = "Connect AI apps"
-	connect_button.icon = _icon("Add")
-	connect_button.flat = true
-	connect_button.tooltip_text = "Add Godot Wingman to Claude, Codex, Cursor, Windsurf, Antigravity, Kimi Code, Qwen Code, Grok Build, Hermes Agent or VS Code."
-	connect_button.pressed.connect(_open_ai_apps_dialog)
-	title_row.add_child(connect_button)
-	title_row.add_child(_build_settings_menu())
-
-	var scroll := ScrollContainer.new()
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	_connections_view.add_child(scroll)
-	_ai_card_list = VBoxContainer.new()
-	_ai_card_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_ai_card_list.add_theme_constant_override("separation", int(6 * _editor_scale))
-	scroll.add_child(_ai_card_list)
-	_no_ai_hint = Label.new()
-	_no_ai_hint.text = "No AI is connected. Start your AI app and ask it to use Godot. Not set up yet? Click Connect AI apps."
-	_no_ai_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_no_ai_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_no_ai_hint.add_theme_color_override("font_color", _dim_text_color())
-	_ai_card_list.add_child(_no_ai_hint)
-	return _connections_view
-
-
-## The menu behind the gear: the mode for AI apps that connect for the first time.
-func _build_settings_menu() -> MenuButton:
-	var settings_button := MenuButton.new()
-	settings_button.icon = _icon("Tools")
-	settings_button.flat = true
-	settings_button.tooltip_text = "Settings"
-	_default_mode_menu = settings_button.get_popup()
-	_default_mode_menu.add_separator("New AIs start with")
-	for mode: String in WingmanSession.MODES:
-		_default_mode_menu.add_radio_check_item(WingmanSession.MODE_LABELS[mode])
-	_default_mode_menu.add_separator("Privacy")
-	_default_mode_menu.add_check_item("Share anonymous usage counts")
-	_telemetry_menu_index = _default_mode_menu.item_count - 1
-	_default_mode_menu.set_item_tooltip(_telemetry_menu_index, TELEMETRY_MENU_TOOLTIP)
-	_default_mode_menu.add_separator("Godot Wingman %s" % _addon_version)
-	_default_mode_menu.about_to_popup.connect(func() -> void:
-		# An environment variable (GODOT_WINGMAN_NO_TELEMETRY, DO_NOT_TRACK) beats the answer, so the
-		# item cannot promise anything then.
-		var is_switched_off := TelemetryConsent.is_switched_off_by_environment()
-		_default_mode_menu.set_item_disabled(_telemetry_menu_index, is_switched_off)
-		_default_mode_menu.set_item_checked(_telemetry_menu_index, not is_switched_off and TelemetryConsent.read_choice() == TelemetryConsent.Choice.YES)
-		_default_mode_menu.set_item_tooltip(_telemetry_menu_index, TELEMETRY_OFF_BY_ENVIRONMENT_TOOLTIP if is_switched_off else TELEMETRY_MENU_TOOLTIP)
-	)
-	_default_mode_menu.index_pressed.connect(func(index: int) -> void:
-		if index == _telemetry_menu_index:
-			var share := TelemetryConsent.read_choice() != TelemetryConsent.Choice.YES
-			TelemetryConsent.write_choice(share)
-			_default_mode_menu.set_item_checked(index, share)
-			return
-		var mode_index := index - 1
-		if mode_index >= 0 and mode_index < WingmanSession.MODES.size():
-			_session.set_default_mode(WingmanSession.MODES[mode_index])
-	)
-	return settings_button
-
-
-func _open_ai_apps_dialog() -> void:
-	var ai_apps_dialog := AiAppsDialog.new()
-	EditorInterface.get_base_control().add_child(ai_apps_dialog)
-	ai_apps_dialog.open()
-
-
-func _build_tab_bar() -> void:
+## The tabs and the gear on one line.
+func _build_tab_row() -> void:
+	var tab_row := HBoxContainer.new()
+	tab_row.add_theme_constant_override("separation", 0)
+	add_child(tab_row)
 	_tab_bar = TabBar.new()
-	_tab_bar.add_tab("Chat")
+	_tab_bar.add_tab("My apps")
+	_tab_bar.add_tab("Wingman AI")
 	_tab_bar.add_tab("Changes")
-	_tab_bar.add_tab("Connections")
 	_style_tab_bar()
 	_tab_bar.tab_changed.connect(_show_tab)
 	_tab_bar.clip_tabs = false
-	add_child(_tab_bar)
+	_tab_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tab_row.add_child(_tab_bar)
+	var settings_button := Button.new()
+	settings_button.name = "SettingsButton"
+	settings_button.icon = _icon(PanelStyle.SETTINGS_ICON)
+	settings_button.flat = true
+	settings_button.tooltip_text = "Settings"
+	settings_button.pressed.connect(func() -> void: _settings_window.open())
+	tab_row.add_child(settings_button)
 
 
-## The AI strip on top and the conversation under it.
-func _build_chat_page() -> Control:
-	_chat_page = VBoxContainer.new()
-	_chat_page.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_chat_page.add_theme_constant_override("separation", int(4 * _editor_scale))
-	_ai_strip = VBoxContainer.new()
-	_ai_strip.add_theme_constant_override("separation", int(2 * _editor_scale))
-	_ai_strip.resized.connect(func() -> void:
-		var is_compact := _ai_strip.size.x < COMPACT_STRIP_WIDTH * _editor_scale
-		if is_compact != _strip_is_compact:
-			_strip_is_compact = is_compact
-			_queue_strip_rebuild()
-	)
-	_chat_page.add_child(_ai_strip)
+## The chips on top, then the question that waits for an answer, then the conversation.
+## With no app connected and nothing said yet, only how to connect one.
+func _build_apps_page() -> Control:
+	_apps_page = VBoxContainer.new()
+	_apps_page.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_apps_page.add_theme_constant_override("separation", int(4 * _editor_scale))
+	_chip_flow = HFlowContainer.new()
+	_chip_flow.add_theme_constant_override("h_separation", int(4 * _editor_scale))
+	_chip_flow.add_theme_constant_override("v_separation", int(4 * _editor_scale))
+	_apps_page.add_child(_chip_flow)
+	_apps_page.add_child(_build_empty_state())
+	_apps_page.add_child(_build_approval_card())
 	_chat_view = ChatView.new(_session)
 	_chat_view.unread_count_changed.connect(func(_unread_count: int) -> void:
-		_refresh_chat_tab_title()
-		_queue_strip_rebuild()
+		_refresh_apps_tab_title()
+		_queue_chip_rebuild()
 	)
-	_chat_view.conversation_changed.connect(func(_conversation_id: int) -> void: _queue_strip_rebuild())
-	_chat_page.add_child(_chat_view)
-	_refresh_chat_tab_title()
-	return _chat_page
+	_chat_view.conversation_changed.connect(func(_conversation_id: int) -> void: _queue_chip_rebuild())
+	_apps_page.add_child(_chat_view)
+	_refresh_apps_tab_title()
+	return _apps_page
 
 
-func _refresh_chat_tab_title() -> void:
+func _build_empty_state() -> Control:
+	_empty_state = VBoxContainer.new()
+	_empty_state.add_theme_constant_override("separation", int(10 * _editor_scale))
+	var title := PanelStyle.make_bold_label("No AI app connected yet")
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_empty_state.add_child(title)
+	var hint := PanelStyle.make_hint("Use Claude Code, Codex, Cursor or another app you already have. It runs outside Godot.")
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_empty_state.add_child(hint)
+	var connect_button := Button.new()
+	connect_button.text = "Connect AI apps"
+	PanelStyle.make_primary(connect_button)
+	connect_button.pressed.connect(func() -> void: _settings_window.open_ai_apps_dialog())
+	_empty_state.add_child(connect_button)
+	var default_row := HBoxContainer.new()
+	_empty_state.add_child(default_row)
+	var default_label := PanelStyle.make_small_label("New apps start with")
+	default_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	default_row.add_child(default_label)
+	_empty_mode_button = SettingsWindow.make_mode_button()
+	_empty_mode_button.tooltip_text = WingmanSession.MODE_TOOLTIP
+	_empty_mode_button.item_selected.connect(func(index: int) -> void: _session.set_default_mode(WingmanSession.MODES[index]))
+	default_row.add_child(_empty_mode_button)
+	return _empty_state
+
+
+## Shown while one of the apps waits for the person: answer right here, or open the dialog
+## with every detail of the change.
+func _build_approval_card() -> Control:
+	_approval_card = PanelContainer.new()
+	_approval_card.name = "ApprovalCard"
+	var warning_color := PanelStyle.color("warning_color")
+	_approval_card.add_theme_stylebox_override("panel", PanelStyle.make_card_box(warning_color, PanelStyle.card_color().lerp(warning_color, 0.08)))
+	var rows := VBoxContainer.new()
+	rows.add_theme_constant_override("separation", int(5 * _editor_scale))
+	_approval_card.add_child(rows)
+	_approval_title = PanelStyle.make_bold_label("")
+	_approval_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	rows.add_child(_approval_title)
+	_approval_detail = PanelStyle.make_hint("")
+	rows.add_child(_approval_detail)
+	var button_row := HBoxContainer.new()
+	button_row.add_theme_constant_override("separation", int(6 * _editor_scale))
+	rows.add_child(button_row)
+	for button_text: String in ["Allow", "Deny", "Details"]:
+		var approval_button := Button.new()
+		approval_button.text = button_text
+		approval_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		match button_text:
+			"Allow":
+				PanelStyle.make_primary(approval_button)
+				approval_button.pressed.connect(func() -> void: ConfirmationPrompt.answer_open_dialog(ConfirmationPrompt.ANSWER_ALLOW))
+			"Deny":
+				approval_button.pressed.connect(func() -> void: ConfirmationPrompt.answer_open_dialog(ConfirmationPrompt.ANSWER_DENY))
+			"Details":
+				approval_button.tooltip_text = "Show the approval dialog with every argument of this change."
+				approval_button.pressed.connect(func() -> void: ConfirmationPrompt.bring_open_dialog_to_front())
+		button_row.add_child(approval_button)
+	_approval_card.visible = false
+	return _approval_card
+
+
+func _build_wingman_page() -> Control:
+	_wingman_page = VBoxContainer.new()
+	_wingman_page.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	return _wingman_page
+
+
+func _refresh_apps_tab_title() -> void:
 	var unread_count: int = _chat_view.get_unread_count()
-	_tab_bar.set_tab_title(TAB_CHAT, "Chat" if unread_count <= 0 else "Chat (%d new)" % unread_count)
+	_tab_bar.set_tab_title(TAB_MY_APPS, "My apps" if unread_count <= 0 else "My apps (%d)" % unread_count)
 
 
-# --- The AI strip ---------------------------------------------------------------------
+# --- The chips --------------------------------------------------------------------------
 
-func _queue_strip_rebuild() -> void:
-	if _strip_rebuild_queued:
+func _queue_chip_rebuild() -> void:
+	if _chip_rebuild_queued:
 		return
-	_strip_rebuild_queued = true
-	_rebuild_ai_strip.call_deferred()
+	_chip_rebuild_queued = true
+	_rebuild_chips.call_deferred()
 
 
-## The AIs that worked most recently, newest first, two to a row and at most four, then
-## "Everyone". A click opens the conversation with that AI (or with every AI) below.
-func _rebuild_ai_strip() -> void:
-	_strip_rebuild_queued = false
-	for child in _ai_strip.get_children():
-		_ai_strip.remove_child(child)
+## "Everyone", one chip per connected app, and "+ Connect". A click on a chip opens that
+## conversation below.
+func _rebuild_chips() -> void:
+	_chip_rebuild_queued = false
+	for child in _chip_flow.get_children():
+		_chip_flow.remove_child(child)
 		child.queue_free()
-	var shown_ids: Array = _get_ranked_connection_ids().slice(0, MAXIMUM_STRIP_AIS)
-	if shown_ids.is_empty():
-		_ai_strip.add_child(_make_small_label("No AI is connected. Open Connections to set one up."))
+	var connection_ids: Array = _session.get_app_connection_ids()
+	var has_history: bool = _session.messages.any(func(message: Dictionary) -> bool: return not message["is_event"])
+	var is_empty := connection_ids.is_empty() and not has_history
+	_empty_state.visible = is_empty
+	_chip_flow.visible = not is_empty
+	_chat_view.visible = not is_empty
+	_refresh_approval_card()
+	if is_empty:
 		return
-	# The first time an AI is there, its conversation opens, so the chat is not empty.
-	if not _has_default_conversation:
+	# The first time an app is there, its conversation opens, so the chat is not empty.
+	if not _has_default_conversation and not connection_ids.is_empty():
 		_has_default_conversation = true
-		_chat_view.select_conversation(shown_ids[0], false)
+		_chat_view.select_conversation(connection_ids[0], false)
 	var selected_id: int = _chat_view.get_conversation_id()
-	var row: HBoxContainer = null
-	for rank in shown_ids.size():
-		if rank % 2 == 0:
-			row = HBoxContainer.new()
-			row.add_theme_constant_override("separation", int(2 * _editor_scale))
-			_ai_strip.add_child(row)
-		row.add_child(_build_strip_chip(rank + 1, shown_ids[rank], selected_id))
-	_ai_strip.add_child(_build_everyone_chip(selected_id))
+	_chip_flow.add_child(_make_chip("Everyone", selected_id == WingmanSession.EVERYONE, null,
+		_chat_view.get_unread_count_for(WingmanSession.EVERYONE),
+		"One message to all your AI apps. What they tell each other shows up here too.",
+		func() -> void: _chat_view.select_conversation(WingmanSession.EVERYONE)))
+	for connection_id: int in connection_ids:
+		var ai_name := String(_session.connections[connection_id]["name"])
+		var status: String = _session.get_ai_status(connection_id)
+		var tooltip := "Chat with %s. %s." % [ai_name, status.capitalize()]
+		var latest_age := _describe_age(_get_latest_change_time(connection_id))
+		if latest_age != "":
+			tooltip += " Last change: %s." % latest_age
+		_chip_flow.add_child(_make_chip(ai_name, connection_id == selected_id, _status_color(status),
+			_chat_view.get_unread_count_for(connection_id), tooltip,
+			_chat_view.select_conversation.bind(connection_id)))
+	var connect_chip := _make_chip("+ Connect", false, null, 0, "Add Godot Wingman to one more AI app.",
+		func() -> void: _settings_window.open_ai_apps_dialog())
+	connect_chip.add_theme_color_override("font_color", PanelStyle.color("accent_color").lightened(0.25))
+	_chip_flow.add_child(connect_chip)
 
 
-func _build_strip_chip(rank: int, connection_id: int, selected_id: int) -> Control:
-	var ai_name := String(_session.connections[connection_id]["name"])
-	var chip := _make_strip_chip(connection_id == selected_id, "Chat with %s." % ai_name, func() -> void: _chat_view.select_conversation(connection_id))
-	var row: HBoxContainer = chip.get_child(0)
-	row.add_child(_make_small_label(str(rank)))
-	var name_label := Label.new()
-	name_label.text = ai_name
-	name_label.clip_text = true
-	name_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	name_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	name_label.add_theme_font_override("font", _theme.get_font("bold", "EditorFonts"))
-	row.add_child(name_label)
-	var state := _get_ai_state(connection_id)
-	var is_compact := _ai_strip.size.x < COMPACT_STRIP_WIDTH * _editor_scale
-	chip.tooltip_text += " %s." % state["badge_text"]
-	if is_compact:
-		row.add_child(_make_status_dot(state["badge_color"]))
-	else:
-		row.add_child(_make_status_badge(state["badge_text"], state["badge_color"]))
-	var unread_count: int = _chat_view.get_unread_count_for(connection_id)
-	if unread_count > 0:
-		row.add_child(_make_unread_label(unread_count))
-	var age_text := _describe_age(float(Dictionary(state["latest_entry"]).get("unix_time", 0.0)))
-	if age_text != "":
-		if is_compact:
-			chip.tooltip_text += " Last change: %s." % age_text
-		else:
-			row.add_child(_make_small_label(age_text))
-	return chip
-
-
-func _build_everyone_chip(selected_id: int) -> Control:
-	var chip := _make_strip_chip(selected_id == WingmanSession.EVERYONE, "One message to all AIs. What the AIs tell each other shows up here too.", func() -> void: _chat_view.select_conversation(WingmanSession.EVERYONE))
-	var row: HBoxContainer = chip.get_child(0)
-	var title := Label.new()
-	title.text = "Everyone"
-	title.add_theme_font_override("font", _theme.get_font("bold", "EditorFonts"))
-	row.add_child(title)
-	var hint := _make_small_label("write to all AIs at once")
-	hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	row.add_child(hint)
-	var unread_count: int = _chat_view.get_unread_count_for(WingmanSession.EVERYONE)
-	if unread_count > 0:
-		row.add_child(_make_unread_label(unread_count))
-	return chip
-
-
-## One clickable line of the strip. The caller fills the row inside it.
-func _make_strip_chip(is_selected: bool, tooltip: String, on_pressed: Callable) -> PanelContainer:
-	var chip := PanelContainer.new()
-	chip.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+## A rounded button; `dot_color` (a Color or null) puts the app's state before its name.
+func _make_chip(text: String, is_selected: bool, dot_color: Variant, unread_count: int, tooltip: String, on_pressed: Callable) -> Button:
+	var chip := Button.new()
+	chip.text = text if unread_count <= 0 else "%s  %d" % [text, unread_count]
 	chip.tooltip_text = tooltip
+	chip.focus_mode = Control.FOCUS_NONE
 	chip.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	var chip_box := _make_box(_card_color() if is_selected else _card_color().lerp(_color("base_color"), 0.5), 0, 6)
-	chip_box.content_margin_top = 3 * _editor_scale
-	chip_box.content_margin_bottom = 3 * _editor_scale
-	chip_box.border_width_bottom = int(maxf(2.0, 2 * _editor_scale))
-	chip_box.border_color = _color("accent_color") if is_selected else Color(0, 0, 0, 0)
-	chip.add_theme_stylebox_override("panel", chip_box)
-	chip.gui_input.connect(func(event: InputEvent) -> void:
-		var click := event as InputEventMouseButton
-		if click != null and click.pressed and click.button_index == MOUSE_BUTTON_LEFT:
-			on_pressed.call()
-	)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", int(6 * _editor_scale))
-	chip.add_child(row)
+	chip.add_theme_font_override("font", _theme.get_font("bold", "EditorFonts"))
+	chip.add_theme_font_size_override("font_size", PanelStyle.small_font_size())
+	var accent_color := PanelStyle.color("accent_color")
+	var box := PanelStyle.make_box(Color(accent_color, 0.18) if is_selected else Color(0, 0, 0, 0), 99, 2)
+	box.content_margin_left = 9 * _editor_scale
+	box.content_margin_right = 9 * _editor_scale
+	box.set_border_width_all(int(maxf(1.0, _editor_scale)))
+	box.border_color = accent_color if is_selected else Color(PanelStyle.color("font_color"), 0.18)
+	var hover_box := box.duplicate()
+	if not is_selected:
+		hover_box.bg_color = Color(PanelStyle.color("font_color"), 0.06)
+	chip.add_theme_stylebox_override("normal", box)
+	chip.add_theme_stylebox_override("pressed", box)
+	chip.add_theme_stylebox_override("hover", hover_box)
+	chip.pressed.connect(on_pressed)
+	if dot_color != null:
+		chip.icon = _make_dot_texture(dot_color)
+		chip.add_theme_constant_override("h_separation", int(5 * _editor_scale))
 	return chip
 
 
-func _make_status_badge(text: String, color: Color) -> PanelContainer:
-	var badge := PanelContainer.new()
-	badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	badge.add_theme_stylebox_override("panel", _make_badge_box(color))
-	var badge_label := Label.new()
-	badge_label.text = text
-	badge_label.add_theme_font_size_override("font_size", _badge_font_size())
-	badge_label.add_theme_color_override("font_color", color)
-	badge.add_child(badge_label)
-	return badge
+## A small filled circle as a button icon.
+func _make_dot_texture(dot_color: Color) -> Texture2D:
+	var size := int(maxf(7.0, 7.0 * _editor_scale))
+	var image := Image.create_empty(size, size, false, Image.FORMAT_RGBA8)
+	var center := (size - 1) / 2.0
+	for x in size:
+		for y in size:
+			var coverage := clampf(size / 2.0 - Vector2(x - center, y - center).length(), 0.0, 1.0)
+			image.set_pixel(x, y, Color(dot_color, coverage))
+	return ImageTexture.create_from_image(image)
 
 
-func _make_status_dot(color: Color) -> Control:
-	var dot := ColorRect.new()
-	dot.color = color
-	dot.custom_minimum_size = Vector2(8, 8) * _editor_scale
-	dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	return dot
+func _status_color(status: String) -> Color:
+	match status:
+		WingmanSession.AI_WORKING:
+			return PanelStyle.color("accent_color")
+		WingmanSession.AI_NEEDS_YOU:
+			return PanelStyle.color("warning_color")
+	return PanelStyle.color("success_color")
 
 
-func _make_unread_label(unread_count: int) -> Label:
-	var unread_label := Label.new()
-	unread_label.text = str(unread_count)
-	unread_label.tooltip_text = "%d new" % unread_count
-	unread_label.add_theme_color_override("font_color", _color("accent_color"))
-	return unread_label
+func _get_latest_change_time(connection_id: int) -> float:
+	for entry_index in range(_session.activity.size() - 1, -1, -1):
+		var entry: Dictionary = _session.activity[entry_index]
+		if int(entry["connection_id"]) == connection_id:
+			return float(entry.get("unix_time", 0.0))
+	return 0.0
 
 
-func _make_badge_box(color: Color) -> StyleBoxFlat:
-	var badge_box := _make_box(Color(color, 0.16), 4, 0)
-	badge_box.content_margin_left = 6 * _editor_scale
-	badge_box.content_margin_right = 6 * _editor_scale
-	badge_box.content_margin_top = 1 * _editor_scale
-	badge_box.content_margin_bottom = 1 * _editor_scale
-	return badge_box
-
-
-func _badge_font_size() -> int:
-	return int(_theme.get_font_size("main_size", "EditorFonts") * 0.85)
-
-
-## The AI connections, the one with the newest change first. AIs that have not changed
-## anything yet come after, the most recently connected first.
-func _get_ranked_connection_ids() -> Array:
-	var latest_entry_ids := {}
-	for entry: Dictionary in _session.activity:
-		latest_entry_ids[int(entry["connection_id"])] = int(entry["id"])
-	var ranked_ids: Array = _session.connections.keys()
-	ranked_ids.sort_custom(func(first_id: int, second_id: int) -> bool:
-		var first_latest: int = latest_entry_ids.get(first_id, -1)
-		var second_latest: int = latest_entry_ids.get(second_id, -1)
-		if first_latest != second_latest:
-			return first_latest > second_latest
-		return first_id > second_id
-	)
-	return ranked_ids
+## The question of the app whose approval dialog is open now; the ones behind it are counted.
+func _refresh_approval_card() -> void:
+	var entry: Dictionary = _session.find_entry(_session.open_approval_entry_id) if _session.open_approval_entry_id != -1 else {}
+	var is_for_an_app: bool = not entry.is_empty() and not _session.is_wingman_ai(int(entry["connection_id"]))
+	_approval_card.visible = is_for_an_app
+	if not is_for_an_app:
+		return
+	_approval_title.text = "%s asks before it changes something" % entry["client"]
+	var waiting_behind := 0
+	for other: Dictionary in _session.activity:
+		if other["status"] == WingmanSession.STATUS_WAITING and int(other["id"]) != int(entry["id"]):
+			waiting_behind += 1
+	_approval_detail.text = String(entry["title"])
+	if waiting_behind > 0:
+		_approval_detail.text += "\n%d more in line after this one." % waiting_behind
 
 
 ## "now", "4 min" or "2 h" since the time given; empty when it is not known.
@@ -408,15 +359,15 @@ static func _describe_age(unix_time: float) -> String:
 	if seconds_ago < 60.0:
 		return "now"
 	if seconds_ago < 3600.0:
-		return "%d min" % floori(seconds_ago / 60.0)
-	return "%d h" % floori(seconds_ago / 3600.0)
+		return "%d min ago" % floori(seconds_ago / 60.0)
+	return "%d h ago" % floori(seconds_ago / 3600.0)
 
 
 ## The editor's own tab look makes the open tab the same grey as the panel, so it looks
 ## like the closed one. Here the open tab gets an accent line and bright text, and the
 ## other tab stays flat and dim.
 func _style_tab_bar() -> void:
-	var tab_padding := 10.0
+	var tab_padding := 7.0
 	var selected_box := _make_box(_card_color(), 0, tab_padding)
 	selected_box.border_width_bottom = int(maxf(2.0, 2 * _editor_scale))
 	selected_box.border_color = _color("accent_color")
@@ -475,164 +426,10 @@ func _build_changes_view() -> Control:
 	return _changes_view
 
 
-## One card per connected AI. Rebuilt only when AIs connect, leave or change mode, so an
-## open mode menu is not closed while the AI works.
-func _rebuild_ai_cards() -> void:
-	for child in _ai_card_list.get_children():
-		if child != _no_ai_hint:
-			child.queue_free()
-	_card_parts.clear()
-	var connection_ids: Array = _session.connections.keys()
-	connection_ids.sort()
-	_no_ai_hint.visible = connection_ids.is_empty()
-	for connection_id: int in connection_ids:
-		_ai_card_list.add_child(_build_ai_card(connection_id, _session.connections[connection_id]))
-	_refresh_ai_card_status()
-	_refresh_version_banner()
-
-
-func _build_ai_card(connection_id: int, connection: Dictionary) -> Control:
-	var card := PanelContainer.new()
-	var card_box := _make_box(_card_color(), 6, 8)
-	card_box.set_border_width_all(1)
-	card_box.border_color = Color(_color("font_color"), 0.08)
-	card.add_theme_stylebox_override("panel", card_box)
-	card.tooltip_text = "Click to chat with %s." % connection["name"]
-	card.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	card.gui_input.connect(func(event: InputEvent) -> void:
-		var click := event as InputEventMouseButton
-		if click != null and click.pressed and click.button_index == MOUSE_BUTTON_LEFT:
-			open_chat_with(connection_id)
-	)
-	var rows := VBoxContainer.new()
-	rows.add_theme_constant_override("separation", int(3 * _editor_scale))
-	card.add_child(rows)
-
-	var name_row := HBoxContainer.new()
-	name_row.add_theme_constant_override("separation", int(8 * _editor_scale))
-	rows.add_child(name_row)
-	name_row.add_child(_build_name_field(connection_id, connection))
-	var mode_button := _make_mode_button()
-	mode_button.select(WingmanSession.MODES.find(connection["mode"]))
-	mode_button.tooltip_text = "What %s may do in this editor. %s keeps this choice in this project.\n\n%s" % [connection["name"], WingmanSession.get_app_display_name(connection["ai_client"]), MODE_TOOLTIP]
-	mode_button.item_selected.connect(func(index: int) -> void: _session.set_connection_mode(connection_id, WingmanSession.MODES[index]))
-	name_row.add_child(mode_button)
-	var images_box := CheckBox.new()
-	images_box.text = "Images"
-	images_box.button_pressed = bool(connection["send_images"])
-	images_box.tooltip_text = "Send screenshots and pictures from the chat to %s. Turn this off when its model cannot see pictures; it then reads the scene as text. %s keeps this choice in this project." % [connection["name"], WingmanSession.get_app_display_name(connection["ai_client"])]
-	images_box.toggled.connect(func(is_on: bool) -> void: _session.set_connection_send_images(connection_id, is_on))
-
-	var details_row := HBoxContainer.new()
-	rows.add_child(details_row)
-	var details_label := _make_small_label("")
-	details_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	details_row.add_child(details_label)
-	details_row.add_child(images_box)
-
-	var status_row := HBoxContainer.new()
-	status_row.add_theme_constant_override("separation", int(6 * _editor_scale))
-	rows.add_child(status_row)
-	var status_badge := PanelContainer.new()
-	status_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	status_row.add_child(status_badge)
-	var badge_label := Label.new()
-	var badge_font_size := int(_theme.get_font_size("main_size", "EditorFonts") * 0.85)
-	badge_label.add_theme_font_size_override("font_size", badge_font_size)
-	badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	# As wide as the longest badge text, so the text after it does not move when the
-	# status changes.
-	var badge_font: Font = _theme.get_font("main", "EditorFonts")
-	var widest_badge := 0.0
-	for badge_text: String in ["Ready", "Working", "Needs you", "Listening"]:
-		widest_badge = maxf(widest_badge, badge_font.get_string_size(badge_text, HORIZONTAL_ALIGNMENT_LEFT, -1, badge_font_size).x)
-	badge_label.custom_minimum_size.x = ceilf(widest_badge)
-	status_badge.add_child(badge_label)
-	var status_label := _make_small_label("")
-	status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	status_row.add_child(status_label)
-
-	var effective_mode := WingmanSession.stricter_mode(connection["server_mode"], connection["mode"])
-	if effective_mode != connection["mode"]:
-		var limit_label := _make_small_label("Limited to %s by its own --mode setting." % String(WingmanSession.MODE_LABELS[effective_mode]).to_lower())
-		limit_label.add_theme_color_override("font_color", _color("warning_color"))
-		rows.add_child(limit_label)
-
-	# Shown while this AI waits for the person: answer right here, or open the dialog
-	# with every detail of the change.
-	var approval_row := HBoxContainer.new()
-	approval_row.add_theme_constant_override("separation", int(6 * _editor_scale))
-	approval_row.visible = false
-	rows.add_child(approval_row)
-	for approval_button_text: String in ["Allow", "Deny", "Details"]:
-		var approval_button := Button.new()
-		approval_button.text = approval_button_text
-		approval_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		match approval_button_text:
-			"Allow":
-				approval_button.pressed.connect(func() -> void: ConfirmationPrompt.answer_open_dialog(ConfirmationPrompt.ANSWER_ALLOW))
-			"Deny":
-				approval_button.pressed.connect(func() -> void: ConfirmationPrompt.answer_open_dialog(ConfirmationPrompt.ANSWER_DENY))
-			"Details":
-				approval_button.tooltip_text = "Show the approval dialog with every argument of this change."
-				approval_button.pressed.connect(func() -> void: ConfirmationPrompt.bring_open_dialog_to_front())
-		approval_row.add_child(approval_button)
-
-	# Tools the person allowed for the rest of the session ("Allow ... for this session"
-	# in the approval dialog). One line however many there are; the names are in the
-	# tooltip.
-	var allowed_tools: Array = connection["tools_allowed"].keys()
-	if not allowed_tools.is_empty():
-		var approvals_row := HBoxContainer.new()
-		rows.add_child(approvals_row)
-		var approvals_label := _make_small_label("%d %s allowed without asking" % [allowed_tools.size(), "tool" if allowed_tools.size() == 1 else "tools"])
-		approvals_label.tooltip_text = "Allowed for this session without asking:
-%s" % "
-".join(PackedStringArray(allowed_tools))
-		approvals_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		approvals_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-		approvals_row.add_child(approvals_label)
-		var ask_again_button := Button.new()
-		ask_again_button.text = "Ask again"
-		ask_again_button.flat = true
-		ask_again_button.tooltip_text = "Forget these permissions: Godot asks before every change again."
-		ask_again_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-		ask_again_button.pressed.connect(func() -> void: _session.forget_session_approvals(connection_id))
-		approvals_row.add_child(ask_again_button)
-
-	_card_parts[connection_id] = {"details": details_label, "badge": status_badge, "badge_label": badge_label, "status": status_label, "approval": approval_row}
-	return card
-
-
-## The name looks like a title and becomes a text field when clicked, so the person can
-## call each AI after the model it uses.
-func _build_name_field(connection_id: int, connection: Dictionary) -> LineEdit:
-	var name_field := LineEdit.new()
-	name_field.text = connection["name"]
-	name_field.flat = true
-	name_field.max_length = 40
-	name_field.select_all_on_focus = true
-	name_field.tooltip_text = "%s. Click to rename, for example after the model this AI uses.
-The other AIs see this name too." % WingmanSession.get_app_display_name(connection["ai_client"])
-	# A long name must not make the whole dock wider.
-	name_field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	name_field.custom_minimum_size.x = 60 * _editor_scale
-	name_field.add_theme_font_override("font", _theme.get_font("bold", "EditorFonts"))
-	var save_name := func() -> void:
-		if name_field.text.strip_edges().is_empty():
-			name_field.text = connection["name"]
-		else:
-			_session.rename_connection(connection_id, name_field.text)
-	name_field.text_submitted.connect(func(_text: String) -> void: name_field.release_focus())
-	name_field.focus_exited.connect(save_name)
-	return name_field
-
-
 # --- Refreshing -----------------------------------------------------------------------
 
 func _refresh_default_mode() -> void:
-	for mode_index in WingmanSession.MODES.size():
-		_default_mode_menu.set_item_checked(mode_index + 1, WingmanSession.MODES[mode_index] == _session.default_mode)
+	_empty_mode_button.select(WingmanSession.MODES.find(_session.default_mode))
 
 
 func _refresh_version_banner() -> void:
@@ -664,67 +461,6 @@ static func _is_version_older(first: String, second: String) -> bool:
 		if first_number != second_number:
 			return first_number < second_number
 	return false
-
-
-## What one AI is doing: the text and color of its badge (Ready, Working, Needs you,
-## Listening), its newest entry in the activity list and how many changes it has made.
-func _get_ai_state(connection_id: int) -> Dictionary:
-	var latest_entry := {}
-	var change_count := 0
-	for entry: Dictionary in _session.activity:
-		if int(entry["connection_id"]) != connection_id:
-			continue
-		latest_entry = entry
-		if entry["status"] == WingmanSession.STATUS_DONE:
-			change_count += 1
-	var status := String(latest_entry.get("status", ""))
-	var badge_text := "Ready"
-	var badge_color := _color("success_color")
-	if _session.listening.has(connection_id):
-		badge_text = "Listening"
-	elif status == WingmanSession.STATUS_RUNNING:
-		badge_text = "Working"
-		badge_color = _color("accent_color")
-	elif status == WingmanSession.STATUS_WAITING:
-		badge_text = "Needs you"
-		badge_color = _color("warning_color")
-	return {"latest_entry": latest_entry, "change_count": change_count, "status": status, "badge_text": badge_text, "badge_color": badge_color}
-
-
-## The lower lines of every card: app, connection time and changes, then a colored
-## badge (Ready, Working, Needs you) with the AI's current or last step.
-func _refresh_ai_card_status() -> void:
-	for connection_id: int in _card_parts:
-		var parts: Dictionary = _card_parts[connection_id]
-		var state := _get_ai_state(connection_id)
-		var latest_entry: Dictionary = state["latest_entry"]
-		var change_count: int = state["change_count"]
-		var connection: Dictionary = _session.connections.get(connection_id, {})
-		var details_label: Label = parts["details"]
-		details_label.text = "%s  ·  since %s  ·  %d %s" % [
-			WingmanSession.get_app_display_name(String(connection.get("ai_client", ""))),
-			connection.get("connected_time", ""),
-			change_count, "change" if change_count == 1 else "changes"]
-		var status: String = state["status"]
-		var badge_color: Color = state["badge_color"]
-		var status_text := "Nothing done yet" if latest_entry.is_empty() else "Last: %s" % latest_entry["title"]
-		if _session.listening.has(connection_id):
-			status_text = "Waiting for your message in the chat"
-		elif status == WingmanSession.STATUS_RUNNING or status == WingmanSession.STATUS_WAITING:
-			status_text = latest_entry["title"]
-		var badge: PanelContainer = parts["badge"]
-		badge.add_theme_stylebox_override("panel", _make_badge_box(badge_color))
-		var badge_label: Label = parts["badge_label"]
-		badge_label.text = state["badge_text"]
-		badge_label.add_theme_color_override("font_color", badge_color)
-		var approval_row: HBoxContainer = parts["approval"]
-		var is_dialog_open_for_it: bool = status == WingmanSession.STATUS_WAITING and int(latest_entry["id"]) == _session.open_approval_entry_id
-		approval_row.visible = is_dialog_open_for_it
-		if status == WingmanSession.STATUS_WAITING and not is_dialog_open_for_it:
-			status_text = "In line for approval: %s" % latest_entry["title"]
-		var status_label: Label = parts["status"]
-		status_label.text = status_text
-		status_label.tooltip_text = status_text
 
 
 func _refresh_activity() -> void:
@@ -760,19 +496,19 @@ func _refresh_activity() -> void:
 	_activity_tree.visible = has_changes
 	_no_changes_hint.visible = not has_changes
 	_update_go_back_button()
-	_refresh_ai_card_status()
+	_refresh_approval_card()
 
 
 func _show_tab(tab_index: int) -> void:
-	_chat_page.visible = tab_index == TAB_CHAT
+	_apps_page.visible = tab_index == TAB_MY_APPS
+	_wingman_page.visible = tab_index == TAB_WINGMAN_AI
 	_changes_view.visible = tab_index == TAB_CHANGES
-	_connections_view.visible = tab_index == TAB_CONNECTIONS
 
 
-## Shows the Chat tab with the conversation with one AI.
+## Shows the My apps tab with the conversation with one AI app.
 func open_chat_with(connection_id: int) -> void:
-	_tab_bar.current_tab = TAB_CHAT
-	_show_tab(TAB_CHAT)
+	_tab_bar.current_tab = TAB_MY_APPS
+	_show_tab(TAB_MY_APPS)
 	_chat_view.select_conversation(connection_id)
 
 
@@ -824,24 +560,6 @@ func _show_message(text: String) -> void:
 
 # --- Look -----------------------------------------------------------------------------
 
-func _make_mode_button() -> OptionButton:
-	var mode_button := OptionButton.new()
-	for mode: String in WingmanSession.MODES:
-		mode_button.add_item(WingmanSession.MODE_LABELS[mode])
-	mode_button.fit_to_longest_item = true
-	return mode_button
-
-
-func _make_small_label(text: String) -> Label:
-	var label := Label.new()
-	label.text = text
-	label.clip_text = true
-	label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	label.mouse_filter = Control.MOUSE_FILTER_PASS
-	label.add_theme_color_override("font_color", _dim_text_color())
-	return label
-
-
 func _make_empty_hint(text: String) -> Label:
 	var label := Label.new()
 	label.text = text
@@ -866,16 +584,12 @@ func _color(color_name: String) -> Color:
 	return _theme.get_color(color_name, "Editor")
 
 
-func _is_dark_theme() -> bool:
-	return _color("base_color").get_luminance() < 0.5
-
-
 func _card_color() -> Color:
-	return _color("base_color").lerp(_color("font_color"), 0.06)
+	return PanelStyle.card_color()
 
 
 func _dim_text_color() -> Color:
-	return Color(_color("font_color"), 0.6)
+	return PanelStyle.dim_text_color()
 
 
 func _icon(icon_name: String) -> Texture2D:

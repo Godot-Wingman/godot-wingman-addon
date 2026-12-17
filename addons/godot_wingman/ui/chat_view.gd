@@ -1,8 +1,8 @@
 @tool
 extends VBoxContainer
-## The Chat tab of the Godot Wingman panel: the person talks to the connected AIs.
+## The conversation of the My apps tab: the person talks to their connected AI apps.
 ##
-## Who the conversation is with (every AI or one of them) is chosen by the strip above
+## Who the conversation is with (every AI app or one of them) is chosen by the chips above
 ## this view in the panel (ui/wingman_dock.gd). Here: the conversation as message
 ## bubbles, the person's on the right, with who wrote to whom, when, and whether the AI
 ## has read it. AI answers are shown as formatted Markdown, code blocks with a Copy
@@ -21,6 +21,7 @@ signal conversation_changed(conversation_id: int)
 const WingmanSession := preload("../session/wingman_session.gd")
 const NoticeBoard := preload("../session/notice_board.gd")
 const MarkdownText := preload("markdown_text.gd")
+const SettingsWindow := preload("settings_window.gd")
 
 const LISTEN_REQUEST := "Listen to me in the Godot Wingman chat."
 const ATTACHMENT_DIRECTORY := "res://.godot/godot_wingman/attachments"
@@ -42,6 +43,8 @@ var _thread_scroll: ScrollContainer
 var _thread_list: VBoxContainer
 var _status_label: Label
 var _copy_request_button: Button
+## What the app of this conversation may do; hidden for "Everyone".
+var _mode_button: OptionButton
 var _attachment_row: HFlowContainer
 var _composer: TextEdit
 var _send_button: Button
@@ -129,6 +132,9 @@ func _build_thread() -> void:
 ## it a toolbar with the attach button, whether the AI hears the message right away,
 ## and Send. Nothing of it takes a row outside the box.
 func _build_composer() -> void:
+	_mode_button = SettingsWindow.make_mode_button()
+	_mode_button.item_selected.connect(func(index: int) -> void: _session.set_connection_mode(_conversation_id, WingmanSession.MODES[index]))
+	add_child(_mode_button)
 	var composer_box := PanelContainer.new()
 	var box_style := _make_box(_composer_color(), 6, 6)
 	box_style.set_border_width_all(int(maxf(1.0, _editor_scale)))
@@ -395,8 +401,13 @@ func _build_attachment_list(attachments: Array, can_remove: bool) -> Control:
 # --- Refreshing -----------------------------------------------------------------------
 
 func _refresh_status() -> void:
-	var has_ai: bool = not _session.connections.is_empty()
+	var has_ai: bool = not _session.get_app_connection_ids().is_empty()
 	_composer.editable = has_ai
+	_mode_button.visible = _session.connections.has(_conversation_id)
+	if _mode_button.visible:
+		var connection: Dictionary = _session.connections[_conversation_id]
+		_mode_button.select(WingmanSession.MODES.find(connection["mode"]))
+		_mode_button.tooltip_text = "What %s may do in this editor.\n\n%s" % [connection["name"], WingmanSession.MODE_TOOLTIP]
 	_copy_request_button.visible = false
 	var status_color := _dim_text_color()
 	var status_text := ""
@@ -627,9 +638,7 @@ func _open_link(link: Variant) -> void:
 ## Every AI first, then the connected AIs, then AIs that left but have messages here.
 func _get_conversation_ids() -> Array[int]:
 	var conversation_ids: Array[int] = [WingmanSession.EVERYONE]
-	var connection_ids: Array = _session.connections.keys()
-	connection_ids.sort()
-	for connection_id: int in connection_ids:
+	for connection_id: int in _session.get_app_connection_ids():
 		conversation_ids.append(connection_id)
 	for message: Dictionary in _session.messages:
 		for connection_id: int in [int(message["from_id"]), int(message["to_id"])]:
@@ -679,7 +688,7 @@ func _describe_read_state(message: Dictionary) -> String:
 
 
 func _empty_conversation_text() -> String:
-	if _session.connections.is_empty():
+	if _session.get_app_connection_ids().is_empty():
 		return "No AI is connected yet."
 	if _conversation_id == WingmanSession.EVERYONE:
 		return "Messages to every AI, and what the AIs tell each other, show up here."

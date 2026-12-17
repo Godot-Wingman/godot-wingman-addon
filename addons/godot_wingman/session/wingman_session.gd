@@ -36,6 +36,16 @@ const EditorChangeWatcher := preload("editor_change_watcher.gd")
 ## From the least to the most strict.
 const MODES: Array[String] = ["full", "confirm", "read-only"]
 const MODE_LABELS := {"full": "Full access", "confirm": "Ask first", "read-only": "Read-only"}
+const MODE_TOOLTIP := "Full access: the AI changes the project freely.\nAsk first: Godot asks you before every change.\nRead-only: the AI can only look.\nIf the AI's own --mode setting is stricter, that one applies."
+## The name the MCP connection of Wingman AI, the AI built into the panel, reports
+## (WINGMAN_AI_APP_NAME in server/src/harness/opencode-conversation.ts). It has its own
+## tab, so it is not one of the person's AI apps.
+const WINGMAN_AI_APP := "wingman-ai"
+## What an AI is doing, as get_ai_status() says it.
+const AI_READY := "ready"
+const AI_WORKING := "working"
+const AI_NEEDS_YOU := "needs you"
+const AI_LISTENING := "listening"
 const MODE_DESCRIPTIONS_FOR_AI := {
 	"full": "full access, you may change the project",
 	"confirm": "the person approves each change you make",
@@ -74,6 +84,7 @@ const RUNNING_CALL_LIMIT_MILLISECONDS := 5 * 60 * 1000
 ## Display names of known AI apps. The key is a part of the name the app's MCP client
 ## reports, in lower case; the first match wins.
 const AI_APP_NAMES := [
+	["wingman-ai", "Wingman AI"],
 	["claude-code", "Claude Code"],
 	["claude", "Claude Desktop"],
 	["codex", "Codex"],
@@ -196,7 +207,8 @@ func add_connection(connection_id: int, description: Dictionary) -> void:
 		"tools_allowed": {},
 		"connected_time": Time.get_time_string_from_system().left(5),
 	}
-	_add_event(connection_id, "%s connected (%s)." % [display_name, MODE_LABELS[get_effective_mode(connection_id, server_mode)]])
+	if ai_client != WINGMAN_AI_APP:
+		_add_event(connection_id, "%s connected (%s)." % [display_name, MODE_LABELS[get_effective_mode(connection_id, server_mode)]])
 	connections_changed.emit()
 
 
@@ -206,8 +218,36 @@ func remove_connection(connection_id: int) -> void:
 		return
 	connections.erase(connection_id)
 	listening.erase(connection_id)
-	_add_event(connection_id, "%s disconnected." % connection["name"])
+	if connection["ai_client"] != WINGMAN_AI_APP:
+		_add_event(connection_id, "%s disconnected." % connection["name"])
 	connections_changed.emit()
+
+
+## The connections of the person's own AI apps, in the order they connected.
+func get_app_connection_ids() -> Array:
+	var connection_ids: Array = connections.keys().filter(func(connection_id: int) -> bool: return not is_wingman_ai(connection_id))
+	connection_ids.sort()
+	return connection_ids
+
+
+func is_wingman_ai(connection_id: int) -> bool:
+	return String(connections.get(connection_id, {}).get("ai_client", "")) == WINGMAN_AI_APP
+
+
+## AI_NEEDS_YOU, AI_WORKING, AI_LISTENING or AI_READY, from the newest thing it did.
+func get_ai_status(connection_id: int) -> String:
+	if listening.has(connection_id):
+		return AI_LISTENING
+	for entry_index in range(activity.size() - 1, -1, -1):
+		var entry := activity[entry_index]
+		if int(entry["connection_id"]) != connection_id:
+			continue
+		if entry["status"] == STATUS_RUNNING:
+			return AI_WORKING
+		if entry["status"] == STATUS_WAITING:
+			return AI_NEEDS_YOU
+		break
+	return AI_READY
 
 
 ## The name shown for a connection, or `fallback` when it is not connected.
@@ -277,6 +317,23 @@ func set_connection_send_images(connection_id: int, send_images: bool) -> void:
 ## Whether pictures may be sent to a connection (true when it is not connected).
 func get_send_images(connection_id: int) -> bool:
 	return bool(connections.get(connection_id, {}).get("send_images", true))
+
+
+## The mode an AI app has, or would start with, in this project.
+func get_app_mode(ai_client: String) -> String:
+	return String(_saved_app_modes.get(ai_client, default_mode))
+
+
+## Sets the mode of an AI app, connected or not.
+func set_app_mode(ai_client: String, mode: String) -> void:
+	if not MODES.has(mode):
+		return
+	for connection_id: int in connections:
+		if connections[connection_id]["ai_client"] == ai_client:
+			set_connection_mode(connection_id, mode)
+	_saved_app_modes[ai_client] = mode
+	_save_settings()
+	settings_changed.emit()
 
 
 ## The mode for AI apps that have none saved yet.

@@ -36,13 +36,16 @@ const MAXIMUM_ACTION_NAMES := 5
 var _connections: Dictionary = {}
 ## Messages from AIs and the person, kept for AIs that connect later.
 var _recent_messages: Array[Dictionary] = []
+## The panel's name for Wingman AI (AI_APP_NAMES in wingman_session.gd).
+const OWN_CHAT_AI_NAME := "Wingman AI"
 
 
 func add_connection(connection_id: int, ai_client: String) -> void:
 	var queue: Array[Dictionary] = []
 	for message in _recent_messages:
 		var age_seconds := Time.get_unix_time_from_system() - float(message["unix_time"])
-		if int(message["from_connection"]) != connection_id and age_seconds <= RECENT_MESSAGE_SECONDS:
+		var is_for_apps_only := ai_client == OWN_CHAT_AI_NAME and int(message["from_connection"]) == PERSON
+		if int(message["from_connection"]) != connection_id and age_seconds <= RECENT_MESSAGE_SECONDS and not is_for_apps_only:
 			queue.append(message)
 	var other_names := get_connected_ai_names(connection_id)
 	if not other_names.is_empty():
@@ -101,7 +104,17 @@ func post_message(from_connection_id: int, from_name: String, text: String, mess
 	while _recent_messages.size() > RECENT_MESSAGE_COUNT:
 		_recent_messages.pop_front()
 	_add(notice)
+	if from_connection_id == PERSON:
+		_forget_in_own_chat_ais(notice)
 	return get_connected_ai_names(from_connection_id)
+
+
+## Wingman AI has a chat of its own: what the person writes to "every AI app" is not for it.
+func _forget_in_own_chat_ais(notice: Dictionary) -> void:
+	for connection_id: int in _connections:
+		if _connections[connection_id]["ai_client"] == OWN_CHAT_AI_NAME:
+			var queue: Array[Dictionary] = _connections[connection_id]["queue"]
+			queue.erase(notice)
 
 
 ## News for one AI only, for example that the person changed what it may do.
