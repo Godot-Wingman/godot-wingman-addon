@@ -187,6 +187,7 @@ func _exit_tree() -> void:
 	_remove_game_bridge_autoload()
 	TelemetryConsent.close_open_question(get_tree())
 	if _dock != null:
+		_dock.shut_down()
 		remove_control_from_docks(_dock)
 		_dock.queue_free()
 		_dock = null

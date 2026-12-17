@@ -1,21 +1,31 @@
 @tool
 extends AcceptDialog
 ## The "Godot Wingman settings" window behind the gear of the panel: the person's AI apps
-## (name, mode, pictures), and privacy. What is used all day stays in the panel; what is
+## (name, mode, pictures), Wingman AI (model, own API key), and privacy. What is used all day stays in the panel; what is
 ## set once is here.
 
 const AiAppsDialog := preload("ai_apps_dialog.gd")
 const PanelStyle := preload("panel_style.gd")
 const TelemetryConsent := preload("telemetry_consent.gd")
 const WingmanSession := preload("../session/wingman_session.gd")
+const WingmanAi := preload("../session/wingman_ai.gd")
 
 const TELEMETRY_TEXT := "Version, system, Godot version, AI app, and how often each tool ran. Never your project, files, prompts or IP address."
 const TELEMETRY_OFF_BY_ENVIRONMENT_TEXT := "Switched off on this computer by the environment variable GODOT_WINGMAN_NO_TELEMETRY or DO_NOT_TRACK. Nothing is sent."
 const TELEMETRY_PAGE := "https://github.com/Godot-Wingman/godot-wingman/blob/main/docs/TELEMETRY.md"
 const PAGE_AI_APPS := 0
-const PAGE_PRIVACY := 1
+const PAGE_WINGMAN_AI := 1
+const PAGE_PRIVACY := 2
+const MODEL_PRIVACY_PAGE := "https://opencode.ai/docs/zen/"
 
 var _session: RefCounted
+var _ai: WingmanAi
+var _model_button: OptionButton
+var _model_note: Label
+var _key_provider_button: OptionButton
+var _key_field: LineEdit
+var _key_note: Label
+var _remove_key_link: LinkButton
 var _page_list: VBoxContainer
 var _page_holder: VBoxContainer
 var _pages: Array[Control] = []
@@ -30,8 +40,9 @@ var _telemetry_hint: Label
 var _status_dots: Dictionary = {}
 
 
-func _init(session: RefCounted, addon_version: String) -> void:
+func _init(session: RefCounted, ai: WingmanAi, addon_version: String) -> void:
 	_session = session
+	_ai = ai
 	title = "Godot Wingman settings"
 	ok_button_text = "Close"
 	# Not exclusive: the approval dialog must be able to open while this window is up.
@@ -56,6 +67,7 @@ func _init(session: RefCounted, addon_version: String) -> void:
 	body.add_child(_page_holder)
 
 	add_page("AI apps", _build_apps_page())
+	add_page("Wingman AI", _build_wingman_page())
 	add_page("Privacy", _build_privacy_page())
 	show_page(PAGE_AI_APPS)
 
@@ -63,9 +75,11 @@ func _init(session: RefCounted, addon_version: String) -> void:
 	_session.activity_changed.connect(_refresh_status_dots)
 	_session.listening_changed.connect(_refresh_status_dots)
 	_session.settings_changed.connect(_refresh_default_mode)
+	_ai.state_changed.connect(_refresh_wingman)
 	about_to_popup.connect(_refresh_privacy)
 	_rebuild_ai_cards()
 	_refresh_default_mode()
+	_refresh_wingman()
 	_refresh_privacy()
 
 
@@ -98,6 +112,8 @@ func show_page(page_index: int) -> void:
 	for index in _pages.size():
 		_pages[index].visible = index == page_index
 		_page_buttons[index].set_pressed_no_signal(index == page_index)
+	if page_index == PAGE_WINGMAN_AI:
+		_refresh_wingman()
 
 
 # --- AI apps --------------------------------------------------------------------------
@@ -261,6 +277,116 @@ func _refresh_status_dots() -> void:
 
 func _refresh_default_mode() -> void:
 	_default_mode_button.select(WingmanSession.MODES.find(_session.default_mode))
+
+
+# --- Wingman AI -----------------------------------------------------------------------
+
+func _build_wingman_page() -> Control:
+	var page := VBoxContainer.new()
+	page.add_theme_constant_override("separation", PanelStyle.scaled(8))
+	var model_row := HBoxContainer.new()
+	page.add_child(model_row)
+	var model_label := PanelStyle.make_bold_label("Model")
+	model_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	model_row.add_child(model_label)
+	_model_button = OptionButton.new()
+	_model_button.fit_to_longest_item = false
+	_model_button.clip_text = true
+	_model_button.custom_minimum_size.x = PanelStyle.scaled(300)
+	_model_button.item_selected.connect(func(index: int) -> void: _ai.set_model(String(_model_button.get_item_metadata(index))))
+	_model_button.get_popup().about_to_popup.connect(_ai.load_models)
+	model_row.add_child(_model_button)
+	_model_note = PanelStyle.make_hint("")
+	page.add_child(_model_note)
+	var privacy_link := PanelStyle.make_link("What happens to your messages", func() -> void: OS.shell_open(MODEL_PRIVACY_PAGE))
+	privacy_link.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	page.add_child(privacy_link)
+
+	var key_card := PanelContainer.new()
+	key_card.add_theme_stylebox_override("panel", PanelStyle.make_card_box(Color(PanelStyle.color("font_color"), 0.1)))
+	page.add_child(key_card)
+	var rows := VBoxContainer.new()
+	rows.add_theme_constant_override("separation", PanelStyle.scaled(5))
+	key_card.add_child(rows)
+	rows.add_child(PanelStyle.make_bold_label("My own API key"))
+	var key_row := HBoxContainer.new()
+	key_row.add_theme_constant_override("separation", PanelStyle.scaled(6))
+	rows.add_child(key_row)
+	_key_provider_button = OptionButton.new()
+	for provider: Dictionary in WingmanAi.KEY_PROVIDERS:
+		_key_provider_button.add_item(provider["name"])
+	key_row.add_child(_key_provider_button)
+	_key_field = LineEdit.new()
+	_key_field.secret = true
+	_key_field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_key_field.text_submitted.connect(func(_text: String) -> void: _save_key())
+	key_row.add_child(_key_field)
+	var save_button := Button.new()
+	save_button.text = "Save"
+	save_button.pressed.connect(_save_key)
+	key_row.add_child(save_button)
+	var note_row := HBoxContainer.new()
+	rows.add_child(note_row)
+	_key_note = PanelStyle.make_hint("")
+	note_row.add_child(_key_note)
+	_remove_key_link = PanelStyle.make_link("Remove the key", func() -> void: _ai.save_api_key("", ""))
+	note_row.add_child(_remove_key_link)
+	return page
+
+
+func _save_key() -> void:
+	if _key_field.text.strip_edges().is_empty():
+		return
+	var provider: Dictionary = WingmanAi.KEY_PROVIDERS[_key_provider_button.selected]
+	var error := _ai.save_api_key(provider["id"], _key_field.text)
+	_key_field.clear()
+	if error != OK:
+		_key_note.text = "The key could not be saved (%s)." % error_string(error)
+
+
+func _refresh_wingman() -> void:
+	fill_model_button(_model_button, _ai)
+	var note := "Your messages go over the internet to the service of the model you pick."
+	if _ai.model == WingmanAi.DEFAULT_MODEL:
+		# Checked against MODEL_PRIVACY_PAGE on 2026-12-17.
+		note = "Your messages go over the internet to OpenCode's service. For this model OpenCode says they are not kept or used for training."
+	elif _ai.model.begins_with("opencode/"):
+		note += " Free models may keep your messages or train on them."
+	if _ai.models_problem != "":
+		note += "\nThe list of models could not be read: %s" % _ai.models_problem
+	elif _ai.is_loading_models:
+		note += "\nReading the list of models..."
+	_model_note.text = note
+	var saved := WingmanAi.read_api_key()
+	var has_key: bool = saved["key"] != ""
+	for index in WingmanAi.KEY_PROVIDERS.size():
+		if WingmanAi.KEY_PROVIDERS[index]["id"] == saved["provider"]:
+			_key_provider_button.select(index)
+	_key_field.placeholder_text = "A key is saved. Paste another to replace it." if has_key else "Paste your key"
+	_key_note.text = "Kept on this computer, never in your project."
+	_key_note.tooltip_text = WingmanAi.get_key_file_path()
+	_key_note.mouse_filter = Control.MOUSE_FILTER_PASS
+	_remove_key_link.visible = has_key
+
+
+## The models of a model select: the free ones first; the chosen one selected.
+static func fill_model_button(model_button: OptionButton, ai: WingmanAi) -> void:
+	model_button.clear()
+	var listed: Array = ai.models.duplicate()
+	listed.sort_custom(func(first: Dictionary, second: Dictionary) -> bool:
+		if bool(first.get("isFree", false)) != bool(second.get("isFree", false)):
+			return bool(first.get("isFree", false))
+		return String(first.get("name", "")) < String(second.get("name", ""))
+	)
+	if not listed.any(func(known: Dictionary) -> bool: return known.get("id", "") == ai.model):
+		listed.push_front({"id": ai.model, "name": ai.get_model_name()})
+	for known: Dictionary in listed:
+		var index := model_button.item_count
+		model_button.add_item(String(known.get("name", known.get("id", ""))))
+		model_button.set_item_metadata(index, known.get("id", ""))
+		model_button.set_item_tooltip(index, String(known.get("providerName", "")))
+		if known.get("id", "") == ai.model:
+			model_button.select(index)
 
 
 # --- Privacy --------------------------------------------------------------------------

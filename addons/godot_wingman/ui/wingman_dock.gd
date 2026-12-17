@@ -14,6 +14,8 @@ const ConfirmationPrompt := preload("confirmation_prompt.gd")
 const ChatView := preload("chat_view.gd")
 const PanelStyle := preload("panel_style.gd")
 const SettingsWindow := preload("settings_window.gd")
+const WingmanAiView := preload("wingman_ai_view.gd")
+const WingmanAi := preload("../session/wingman_ai.gd")
 const WingmanSession := preload("../session/wingman_session.gd")
 
 const TAB_MY_APPS := 0
@@ -45,7 +47,8 @@ var _approval_card: PanelContainer
 var _approval_title: Label
 var _approval_detail: Label
 var _chat_view: VBoxContainer
-var _wingman_page: VBoxContainer
+var _wingman_ai: WingmanAi
+var _wingman_page: WingmanAiView
 var _changes_view: VBoxContainer
 var _activity_tree: Tree
 var _no_changes_hint: Label
@@ -64,10 +67,14 @@ func _init(session: RefCounted, addon_version: String) -> void:
 	add_theme_constant_override("separation", int(4 * _editor_scale))
 	_build_version_banner()
 	_build_tab_row()
+	_wingman_ai = WingmanAi.new(_session)
+	add_child(_wingman_ai)
 	add_child(_build_apps_page())
-	add_child(_build_wingman_page())
+	_wingman_page = WingmanAiView.new(_wingman_ai, _session)
+	_wingman_page.settings_requested.connect(func() -> void: _settings_window.open(SettingsWindow.PAGE_WINGMAN_AI))
+	add_child(_wingman_page)
 	add_child(_build_changes_view())
-	_settings_window = SettingsWindow.new(_session, addon_version)
+	_settings_window = SettingsWindow.new(_session, _wingman_ai, addon_version)
 	_settings_window.visible = false
 	add_child(_settings_window)
 	# The ages in the chips' tooltips grow without any other event.
@@ -87,6 +94,11 @@ func _init(session: RefCounted, addon_version: String) -> void:
 	_refresh_version_banner()
 	_rebuild_chips()
 	_show_tab(TAB_MY_APPS)
+
+
+## Ends the programs Wingman AI started.
+func shut_down() -> void:
+	_wingman_ai.shut_down()
 
 
 func _on_connections_changed() -> void:
@@ -214,12 +226,6 @@ func _build_approval_card() -> Control:
 		button_row.add_child(approval_button)
 	_approval_card.visible = false
 	return _approval_card
-
-
-func _build_wingman_page() -> Control:
-	_wingman_page = VBoxContainer.new()
-	_wingman_page.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	return _wingman_page
 
 
 func _refresh_apps_tab_title() -> void:
