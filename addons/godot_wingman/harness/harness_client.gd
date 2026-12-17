@@ -14,6 +14,8 @@ extends RefCounted
 signal host_ready(protocol: int)
 ## An event of one conversation, for example {"kind": "text", "text": "..."}.
 signal event_received(conversation_id: String, event: Dictionary)
+## The models a conversation can use: {"id", "name", "providerName", "isFree"} each.
+signal models_received(conversation_id: String, models: Array)
 ## The host did not understand a command.
 signal problem_reported(conversation_id: String, message: String)
 signal host_ended
@@ -67,12 +69,13 @@ func start(executable_path: String, arguments: PackedStringArray = ["harness-hos
 	return OK
 
 
-func start_conversation(conversation_id: String, backend: String, project_path: String, model: String = "", session_id: String = "") -> void:
+## Optional settings: "model", "sessionId", "mode" ("full", "confirm" or "read-only") and
+## "environment" (extra variables for the backend, for example an API key).
+func start_conversation(conversation_id: String, backend: String, project_path: String, settings: Dictionary = {}) -> void:
 	var command := {"type": "start", "conversationId": conversation_id, "backend": backend, "projectPath": project_path}
-	if model != "":
-		command["model"] = model
-	if session_id != "":
-		command["sessionId"] = session_id
+	for key: String in ["model", "sessionId", "mode", "environment"]:
+		if settings.get(key) not in [null, "", {}]:
+			command[key] = settings[key]
 	_send(command)
 
 
@@ -80,8 +83,23 @@ func send_message(conversation_id: String, text: String) -> void:
 	_send({"type": "send", "conversationId": conversation_id, "text": text})
 
 
-func answer_permission(conversation_id: String, request_id: String, allowed: bool) -> void:
-	_send({"type": "permission", "conversationId": conversation_id, "requestId": request_id, "allowed": allowed})
+## With always = true, the same thing is not asked again in this conversation.
+func answer_permission(conversation_id: String, request_id: String, allowed: bool, always: bool = false) -> void:
+	_send({"type": "permission", "conversationId": conversation_id, "requestId": request_id, "allowed": allowed, "always": always})
+
+
+func set_mode(conversation_id: String, mode: String) -> void:
+	_send({"type": "mode", "conversationId": conversation_id, "mode": mode})
+
+
+## Stops the answer that is being written; the conversation stays.
+func abort_answer(conversation_id: String) -> void:
+	_send({"type": "abort", "conversationId": conversation_id})
+
+
+## The answer arrives as models_received.
+func request_models(conversation_id: String) -> void:
+	_send({"type": "models", "conversationId": conversation_id})
 
 
 ## Stops the AI of one conversation and forgets it.
@@ -170,5 +188,7 @@ func _handle_line(line: String) -> void:
 			var event: Variant = message.get("event", {})
 			if event is Dictionary:
 				event_received.emit(String(message.get("conversationId", "")), event)
+		"models":
+			models_received.emit(String(message.get("conversationId", "")), Array(message.get("models", [])))
 		"problem":
 			problem_reported.emit(String(message.get("conversationId", "")), String(message.get("message", "")))
