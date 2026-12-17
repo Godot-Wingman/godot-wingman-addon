@@ -49,8 +49,8 @@ static func convert_for_property(object: Object, property_path: String, input: V
 	var property_type := int(property_information["type"])
 	var property_class := String(property_information.get("class_name", ""))
 	if property_type == TYPE_OBJECT and int(property_information.get("hint", 0)) == PROPERTY_HINT_RESOURCE_TYPE:
-		# For resources the accepted class is in the hint, for example "Texture2D".
-		property_class = String(property_information.get("hint_string", "")).get_slice(",", 0)
+		# For resources the accepted classes are in the hint, for example "Texture2D".
+		property_class = String(property_information.get("hint_string", ""))
 	return ValueCodec.from_json_value(input, property_type, property_class, scene_root)
 
 
@@ -107,7 +107,7 @@ static func describe_type(property_information: Dictionary) -> String:
 	var hint_string := String(property_information.get("hint_string", ""))
 	if property_type == TYPE_OBJECT:
 		if hint == PROPERTY_HINT_RESOURCE_TYPE and hint_string != "":
-			return hint_string
+			return ValueCodec.shorten_class_list(hint_string)
 		var object_class := String(property_information.get("class_name", ""))
 		return object_class if object_class != "" else "Object"
 	var type_name := "Variant" if property_type == TYPE_NIL else type_string(property_type)

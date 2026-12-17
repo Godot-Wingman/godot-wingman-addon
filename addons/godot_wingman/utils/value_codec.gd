@@ -260,21 +260,55 @@ static func _parse_object(input: Variant, target_class: String, scene_root: Node
 		if not ResourceLoader.exists(text):
 			return _failure("No resource exists at '%s'." % text)
 		var resource := load(text)
-		if target_class != "" and ClassDB.class_exists(target_class) and not resource.is_class(target_class):
-			return _failure("'%s' is a %s, but this property needs a %s." % [text, resource.get_class(), target_class])
+		var needed_classes := _checkable_classes(target_class)
+		if not needed_classes.is_empty() and not _is_one_of(resource.get_class(), needed_classes):
+			return _failure("'%s' is a %s, but this property needs a %s." % [text, resource.get_class(), " or ".join(needed_classes)])
 		return _success(resource)
 
-	if target_class != "" and ClassDB.class_exists(target_class) and ClassDB.is_parent_class(target_class, "Resource"):
-		if ClassDB.class_exists(text) and ClassDB.can_instantiate(text) and ClassDB.is_parent_class(text, target_class):
+	var accepted_classes := _checkable_classes(target_class)
+	if Array(accepted_classes).any(func(accepted: String) -> bool: return ClassDB.is_parent_class(accepted, "Resource")):
+		if ClassDB.class_exists(text) and ClassDB.can_instantiate(text) and _is_one_of(text, accepted_classes):
 			# A class name creates a new, empty resource of that class, like "New ..." in the inspector.
 			return _success(ClassDB.instantiate(text))
-		return _failure("'%s' is not a resource path or a %s class name." % [text, target_class])
+		return _failure("'%s' is not a resource path or a %s class name." % [text, " or ".join(accepted_classes)])
 
 	if scene_root != null:
 		var node := scene_root if text == "." else scene_root.get_node_or_null(NodePath(text))
 		if node != null:
 			return _success(node)
 	return _failure("Could not find a node or resource named '%s'." % text)
+
+
+## "Mesh" for a list like "QuadMesh,BoxMesh,Mesh" (Godot 4.8 names every class a property takes):
+## when one entry covers all others, it says enough. Other lists are returned as they are.
+static func shorten_class_list(class_list: String) -> String:
+	var classes := class_list.split(",", false)
+	for candidate in classes:
+		var covers_all := Array(classes).all(
+			func(other: String) -> bool: return ClassDB.class_exists(other) and ClassDB.is_parent_class(other, candidate)
+		)
+		if covers_all:
+			return candidate
+	return class_list
+
+
+## The classes a value can be checked against. Godot names them as "Texture2D" or as a list like
+## "CanvasItemMaterial,ShaderMaterial". Empty when there is nothing to check: no class, or a script class.
+static func _checkable_classes(class_list: String) -> PackedStringArray:
+	var classes := PackedStringArray()
+	for entry in class_list.split(",", false):
+		if entry.begins_with("-"):
+			continue  # Godot's way of leaving one class out of the list.
+		if not ClassDB.class_exists(entry):
+			return PackedStringArray()
+		classes.append(entry)
+	return classes
+
+
+static func _is_one_of(object_class: String, classes: PackedStringArray) -> bool:
+	return Array(classes).any(
+		func(accepted: String) -> bool: return ClassDB.is_parent_class(object_class, accepted)
+	)
 
 
 static func _is_packed_array_type(variant_type: int) -> bool:
@@ -297,8 +331,9 @@ static func build_resource(description: Dictionary, target_class: String = "", s
 		return _failure("'%s' is not a resource class." % resource_type)
 	if not ClassDB.can_instantiate(resource_type):
 		return _failure("%s is a base class and cannot be created directly." % resource_type)
-	if target_class != "" and ClassDB.class_exists(target_class) and not ClassDB.is_parent_class(resource_type, target_class):
-		return _failure("This property needs a %s, but %s is not one." % [target_class, resource_type])
+	var accepted_classes := _checkable_classes(target_class)
+	if not accepted_classes.is_empty() and not _is_one_of(resource_type, accepted_classes):
+		return _failure("This property needs a %s, but %s is not one." % [" or ".join(accepted_classes), resource_type])
 	var resource: Resource = ClassDB.instantiate(resource_type)
 	var properties: Variant = description.get("properties", {})
 	if not properties is Dictionary:
@@ -313,7 +348,7 @@ static func build_resource(description: Dictionary, target_class: String = "", s
 			return _failure("%s has no property '%s'." % [resource_type, property_name])
 		var property_class := String(property_information.get("class_name", ""))
 		if int(property_information["type"]) == TYPE_OBJECT and int(property_information.get("hint", 0)) == PROPERTY_HINT_RESOURCE_TYPE:
-			property_class = String(property_information.get("hint_string", "")).get_slice(",", 0)
+			property_class = String(property_information.get("hint_string", ""))
 		var conversion := from_json_value(properties[property_name], int(property_information["type"]), property_class, scene_root)
 		if not conversion["ok"]:
 			return _failure("%s.%s: %s" % [resource_type, property_name, conversion["error"]])

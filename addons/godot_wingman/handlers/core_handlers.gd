@@ -266,7 +266,7 @@ static func describe_property_type(property: Dictionary) -> String:
 	var variant_type := int(property.get("type", TYPE_NIL))
 	var type_class := String(property.get("class_name", ""))
 	if variant_type == TYPE_OBJECT:
-		return type_class if type_class != "" else "Object"
+		return ValueCodec.shorten_class_list(type_class) if type_class != "" else "Object"
 	if variant_type == TYPE_NIL:
 		return "Variant"
 	if variant_type == TYPE_ARRAY and int(property.get("hint", 0)) == PROPERTY_HINT_ARRAY_TYPE:
