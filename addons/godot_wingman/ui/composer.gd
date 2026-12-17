@@ -26,7 +26,7 @@ const MAXIMUM_LINES := 8
 ## Selects that belong to the next message go here.
 var top_row: HBoxContainer
 ## Between the attach button and Send.
-var status_row: HBoxContainer
+var status_row: HFlowContainer
 var text_edit: TextEdit
 var attachments: Array[Dictionary] = []
 
@@ -88,7 +88,8 @@ func _init() -> void:
 	add_menu.id_pressed.connect(_on_add_menu_pressed)
 	toolbar.add_child(add_button)
 
-	status_row = HBoxContainer.new()
+	# Wraps: in a narrow dock a button here goes under the text beside it.
+	status_row = HFlowContainer.new()
 	status_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	toolbar.add_child(status_row)
 

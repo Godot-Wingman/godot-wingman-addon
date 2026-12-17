@@ -130,6 +130,7 @@ func _build_composer() -> void:
 
 	_status_label = Label.new()
 	_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_status_label.custom_minimum_size.x = 110 * _editor_scale
 	_status_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_status_label.clip_text = true
 	_status_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
