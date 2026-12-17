@@ -50,6 +50,12 @@ var model := DEFAULT_MODEL
 ## {"id", "name", "providerName", "isFree"} each; empty until they were asked for.
 var models: Array = []
 var is_loading_models := false
+## Whether OpenCode is on this computer: {} until the host said, then {"installed", "downloadBytes", ...}.
+var engine: Dictionary = {}
+var is_installing_engine := false
+var downloaded_percent := 0
+## Why the last download failed, or "".
+var engine_problem := ""
 ## Why the model list could not be read, or "".
 var models_problem := ""
 ## {"command": String, "arguments": PackedStringArray, "version": String} used instead of the
@@ -109,9 +115,52 @@ func get_program_problem() -> String:
 
 # --- What the person does -------------------------------------------------------------
 
+## The first screen's button: downloads OpenCode first when it is not there.
 func start() -> void:
+	if engine.get("is_unreachable", false):
+		engine = {}
+		check_engine()
+		return
+	if engine.get("installed", true) == false:
+		_install_engine()
+		return
 	is_started = true
 	_save()
+	state_changed.emit()
+
+
+## Asks the host whether OpenCode is there; the answer arrives with state_changed.
+func check_engine() -> void:
+	if not engine.is_empty() or get_program_problem() != "" or not _ensure_host():
+		return
+	engine = {"is_asked": true}
+	_client.request_engine()
+
+
+func _install_engine() -> void:
+	if is_installing_engine or not _ensure_host():
+		return
+	is_installing_engine = true
+	downloaded_percent = 0
+	engine_problem = ""
+	_client.install_engine()
+	state_changed.emit()
+
+
+func _on_engine(reported: Dictionary) -> void:
+	var was_installing := is_installing_engine
+	is_installing_engine = false
+	engine = reported
+	engine_problem = String(reported.get("problem", ""))
+	# The person pressed Start to get here.
+	if was_installing and bool(reported.get("installed", false)):
+		start()
+	else:
+		state_changed.emit()
+
+
+func _on_engine_progress(received_bytes: int, total_bytes: int) -> void:
+	downloaded_percent = int(100.0 * received_bytes / maxi(total_bytes, 1))
 	state_changed.emit()
 
 
@@ -226,18 +275,27 @@ func save_api_key(provider_id: String, key: String) -> Error:
 
 # --- The conversation -----------------------------------------------------------------
 
-func _ensure_conversation() -> bool:
+## Starts the harness host when it is not running.
+func _ensure_host() -> bool:
 	if _client == null:
 		_client = HarnessClient.new()
 		_client.event_received.connect(_on_event)
 		_client.models_received.connect(_on_models)
 		_client.problem_reported.connect(_on_problem)
 		_client.host_ended.connect(_on_host_ended)
+		_client.engine_reported.connect(_on_engine)
+		_client.engine_progressed.connect(_on_engine_progress)
 	if not _client.is_running():
 		var program := get_program()
 		if program.is_empty() or _client.start(program["command"], program["arguments"]) != OK:
 			return false
 		_has_conversation = false
+	return true
+
+
+func _ensure_conversation() -> bool:
+	if not _ensure_host():
+		return false
 	if not _has_conversation:
 		_sent_mode = get_mode()
 		var settings := {"model": model, "sessionId": _open_code_session_id, "mode": _sent_mode}
@@ -351,6 +409,12 @@ func _on_problem(_conversation_id: String, message: String) -> void:
 func _on_host_ended() -> void:
 	_has_conversation = false
 	is_loading_models = false
+	if is_installing_engine:
+		is_installing_engine = false
+		engine_problem = "The Godot Wingman program stopped during the download."
+	# Not {}: the panel would ask again at once, and a program that keeps ending would be
+	# started over and over. "Try again" asks again.
+	engine = {"is_unreachable": true}
 	if is_working:
 		var error_output := _client.get_last_error_output().strip_edges()
 		_add_item({"type": "error", "text": "The Godot Wingman program stopped." if error_output == "" else "The Godot Wingman program stopped:\n%s" % error_output})

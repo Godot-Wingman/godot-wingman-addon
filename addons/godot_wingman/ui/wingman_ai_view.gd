@@ -73,6 +73,8 @@ const QUESTIONS := {
 var _ai: WingmanAi
 var _session: RefCounted
 var _first_screen: VBoxContainer
+var _start_button: Button
+var _start_note: Label
 var _program_screen: VBoxContainer
 var _program_text: Label
 var _program_button: Button
@@ -130,15 +132,13 @@ func _build_first_screen() -> Control:
 	card_rows.add_child(privacy_link)
 	_first_screen.add_child(card)
 
-	var start_button := Button.new()
-	start_button.text = "Start"
-	PanelStyle.make_primary(start_button)
-	start_button.pressed.connect(_ai.start)
-	_first_screen.add_child(start_button)
-	var key_link := PanelStyle.make_link("Use my own API key", func() -> void:
-		_ai.start()
-		settings_requested.emit()
-	)
+	_start_button = Button.new()
+	PanelStyle.make_primary(_start_button)
+	_start_button.pressed.connect(_ai.start)
+	_first_screen.add_child(_start_button)
+	_start_note = PanelStyle.make_hint("")
+	_first_screen.add_child(_start_note)
+	var key_link := PanelStyle.make_link("Use my own API key", func() -> void: settings_requested.emit())
 	key_link.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	_first_screen.add_child(key_link)
 	var spacer := Control.new()
@@ -218,14 +218,20 @@ func _build_chat() -> Control:
 func _refresh() -> void:
 	var problem := _ai.get_program_problem()
 	_program_screen.visible = problem != ""
-	_first_screen.visible = problem == "" and not _ai.is_started
-	_chat.visible = problem == "" and _ai.is_started
+	# Also after it was started once, when OpenCode is gone from the computer since.
+	var is_engine_missing: bool = _ai.engine.get("installed", true) == false
+	_first_screen.visible = problem == "" and (not _ai.is_started or is_engine_missing)
+	_chat.visible = problem == "" and not _first_screen.visible
+	if problem == "" and is_visible_in_tree():
+		_ai.check_engine.call_deferred()
 	if problem == WingmanAi.PROGRAM_MISSING:
 		_program_text.text = "Wingman AI needs the Godot Wingman program on this computer. The addon alone cannot run an AI."
 		_program_button.text = "Show how to install it"
 	elif problem == WingmanAi.PROGRAM_TOO_OLD:
 		_program_text.text = "Wingman AI needs Godot Wingman %s or newer. This computer has %s. Run this in a terminal:\n%s" % [WingmanAi.MINIMUM_PROGRAM_VERSION, _ai.get_program().get("version", "an older one"), UPDATE_COMMAND]
 		_program_button.text = "Copy the command"
+	if _first_screen.visible:
+		_refresh_start_button()
 	if not _chat.visible:
 		return
 	_composer.set_busy(_ai.is_working)
@@ -234,6 +240,29 @@ func _refresh() -> void:
 	_mode_button.tooltip_text = "What Wingman AI may do.\n\n%s" % WingmanSession.MODE_TOOLTIP
 	_refresh_model_button()
 	_refresh_approval()
+
+
+## "Start", or what has to be downloaded first and how far that is.
+func _refresh_start_button() -> void:
+	var needs_download: bool = _ai.engine.get("installed", true) == false
+	var megabytes := roundi(float(_ai.engine.get("downloadBytes", 0)) / 1000000.0)
+	var is_checking: bool = _ai.engine.get("is_asked", false)
+	_start_button.disabled = _ai.is_installing_engine or is_checking
+	if _ai.is_installing_engine:
+		_start_button.text = "Downloading... %d%%" % _ai.downloaded_percent
+	elif is_checking:
+		_start_button.text = "Checking..."
+	elif _ai.engine.get("is_unreachable", false):
+		_start_button.text = "Try again"
+	elif needs_download:
+		_start_button.text = "Download and start (%d MB)" % megabytes
+	else:
+		_start_button.text = "Start"
+	var note := "Wingman AI runs on OpenCode, a free open source program. It is downloaded once from OpenCode's GitHub releases and checked before it runs." if needs_download else ""
+	if _ai.engine_problem != "":
+		note = _ai.engine_problem
+	_start_note.text = note
+	_start_note.visible = note != ""
 
 
 func _refresh_model_button() -> void:

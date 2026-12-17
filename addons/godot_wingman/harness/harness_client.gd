@@ -16,6 +16,9 @@ signal host_ready(protocol: int)
 signal event_received(conversation_id: String, event: Dictionary)
 ## The models a conversation can use: {"id", "name", "providerName", "isFree"} each.
 signal models_received(conversation_id: String, models: Array)
+## Whether OpenCode is on this computer: {"installed", "version", "downloadBytes", "problem"?}.
+signal engine_reported(engine: Dictionary)
+signal engine_progressed(received_bytes: int, total_bytes: int)
 ## The host did not understand a command.
 signal problem_reported(conversation_id: String, message: String)
 signal host_ended
@@ -100,6 +103,16 @@ func abort_answer(conversation_id: String) -> void:
 ## The answer arrives as models_received.
 func request_models(conversation_id: String) -> void:
 	_send({"type": "models", "conversationId": conversation_id})
+
+
+## The answer arrives as engine_reported.
+func request_engine() -> void:
+	_send({"type": "engine"})
+
+
+## Downloads OpenCode: engine_progressed while it runs, engine_reported at the end.
+func install_engine() -> void:
+	_send({"type": "install_engine"})
 
 
 ## Stops the AI of one conversation and forgets it.
@@ -190,5 +203,9 @@ func _handle_line(line: String) -> void:
 				event_received.emit(String(message.get("conversationId", "")), event)
 		"models":
 			models_received.emit(String(message.get("conversationId", "")), Array(message.get("models", [])))
+		"engine":
+			engine_reported.emit(message)
+		"engine_progress":
+			engine_progressed.emit(int(message.get("receivedBytes", 0)), int(message.get("totalBytes", 0)))
 		"problem":
 			problem_reported.emit(String(message.get("conversationId", "")), String(message.get("message", "")))
