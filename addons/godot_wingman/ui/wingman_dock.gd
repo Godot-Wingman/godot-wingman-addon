@@ -138,6 +138,11 @@ func _build_tab_row() -> void:
 	settings_button.icon = _icon(PanelStyle.SETTINGS_ICON)
 	settings_button.flat = true
 	settings_button.tooltip_text = "Settings"
+	for state in ["normal", "hover", "pressed", "hover_pressed", "disabled", "focus"]:
+		var box := StyleBoxEmpty.new()
+		box.content_margin_left = 3 * _editor_scale
+		box.content_margin_right = 3 * _editor_scale
+		settings_button.add_theme_stylebox_override(state, box)
 	settings_button.pressed.connect(func() -> void: _settings_window.open())
 	tab_row.add_child(settings_button)
 
@@ -373,7 +378,8 @@ static func _describe_age(unix_time: float) -> String:
 ## like the closed one. Here the open tab gets an accent line and bright text, and the
 ## other tab stays flat and dim.
 func _style_tab_bar() -> void:
-	var tab_padding := 7.0
+	# Small, so that the three tabs and the gear fit a narrow dock.
+	var tab_padding := 3.0
 	var selected_box := _make_box(_card_color(), 0, tab_padding)
 	selected_box.border_width_bottom = int(maxf(2.0, 2 * _editor_scale))
 	selected_box.border_color = _color("accent_color")
@@ -413,7 +419,8 @@ func _build_changes_view() -> Control:
 	_no_changes_hint = _make_empty_hint("No changes yet. Every change an AI makes is listed here, and you can take the project back to how it was before any of them.")
 	_changes_view.add_child(_no_changes_hint)
 
-	var footer := HBoxContainer.new()
+	# The second button goes to its own line when the dock is narrow.
+	var footer := HFlowContainer.new()
 	_changes_view.add_child(footer)
 	_go_back_button = Button.new()
 	_go_back_button.text = "Go back to before this step"
