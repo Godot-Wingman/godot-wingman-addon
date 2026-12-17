@@ -103,9 +103,16 @@ func add_page(page_name: String, page: Control) -> void:
 	page_button.pressed.connect(show_page.bind(page_index))
 	_page_list.add_child(page_button)
 	_page_buttons.append(page_button)
+	# Scrolls, so that no page can make the window taller: wrapping text reports a huge height
+	# before it knows how wide it will be, and the window grew to fit that.
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	page.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_page_holder.add_child(page)
-	_pages.append(page)
+	scroll.add_child(page)
+	_page_holder.add_child(scroll)
+	_pages.append(scroll)
 
 
 func show_page(page_index: int) -> void:
@@ -206,6 +213,7 @@ func _build_ai_card(connection_id: int, connection: Dictionary) -> Control:
 	name_row.add_child(_build_name_field(connection_id, connection))
 	var since_label := PanelStyle.make_small_label("since %s" % connection["connected_time"])
 	since_label.clip_text = false
+	since_label.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
 	since_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	name_row.add_child(since_label)
 	var mode_button := make_mode_button()
@@ -235,6 +243,7 @@ func _build_ai_card(connection_id: int, connection: Dictionary) -> Control:
 		rows.add_child(approvals_row)
 		var approvals_label := PanelStyle.make_small_label("%d %s allowed without asking" % [allowed_tools.size(), "tool" if allowed_tools.size() == 1 else "tools"])
 		approvals_label.clip_text = false
+		approvals_label.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
 		approvals_label.tooltip_text = "Allowed for this session without asking:\n%s" % "\n".join(PackedStringArray(allowed_tools))
 		approvals_row.add_child(approvals_label)
 		var ask_again_link := PanelStyle.make_link("Ask again", func() -> void: _session.forget_session_approvals(connection_id))

@@ -185,9 +185,12 @@ func _build_empty_state() -> Control:
 	PanelStyle.make_primary(connect_button)
 	connect_button.pressed.connect(func() -> void: _settings_window.open_ai_apps_dialog())
 	_empty_state.add_child(connect_button)
-	var default_row := HBoxContainer.new()
+	# The box goes under its label when the dock is narrow.
+	var default_row := HFlowContainer.new()
 	_empty_state.add_child(default_row)
 	var default_label := PanelStyle.make_small_label("New apps start with")
+	default_label.clip_text = false
+	default_label.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
 	default_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	default_row.add_child(default_label)
 	_empty_mode_button = SettingsWindow.make_mode_button()

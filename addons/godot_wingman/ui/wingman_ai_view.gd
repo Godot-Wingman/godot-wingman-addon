@@ -193,6 +193,7 @@ func _build_chat() -> Control:
 	_model_button = OptionButton.new()
 	_model_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_model_button.clip_text = true
+	_model_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_model_button.fit_to_longest_item = false
 	_model_button.tooltip_text = "The model that answers."
 	_model_button.item_selected.connect(_on_model_selected)
@@ -436,8 +437,12 @@ func _refresh_approval() -> void:
 	var entry: Dictionary = _session.find_entry(_session.open_approval_entry_id) if _session.open_approval_entry_id != -1 else {}
 	if entry.is_empty() or not _session.is_wingman_ai(int(entry["connection_id"])):
 		return
-	var card := _make_ask_card("May I change this in your project?", String(entry["title"]))
-	var button_row: HBoxContainer = card.get_child(0).get_child(-1)
+	var card := _make_ask_card("May I change this in your project?", "")
+	var rows: VBoxContainer = card.get_child(0)
+	var what := PanelStyle.make_hint(String(entry["title"]))
+	rows.add_child(what)
+	rows.move_child(what, 1)
+	var button_row: HBoxContainer = rows.get_child(-1)
 	_add_answer_button(button_row, "Yes", func() -> void: ConfirmationPrompt.answer_open_dialog(ConfirmationPrompt.ANSWER_ALLOW), true)
 	_add_answer_button(button_row, "No", func() -> void: ConfirmationPrompt.answer_open_dialog(ConfirmationPrompt.ANSWER_DENY))
 	_add_answer_button(button_row, "Details", ConfirmationPrompt.bring_open_dialog_to_front)
