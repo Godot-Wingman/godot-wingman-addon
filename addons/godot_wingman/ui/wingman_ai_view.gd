@@ -62,6 +62,21 @@ const STEP_WORDS := {
 	"search_project": ["Searching the project", "Searched the project"],
 	"webfetch": ["Reading a web page", "Read a web page"],
 	"todowrite": ["Planning", "Updated its plan"],
+	"tell_other_ais": ["Telling the other AIs", "Told the other AIs"],
+	"get_status": ["Checking the editor", "Checked the editor"],
+	"get_guide": ["Reading a guide", "Read a guide"],
+	"list_toolsets": ["Looking at its tools", "Looked at its tools"],
+	"toggle_toolsets": ["Getting more tools", "Got more tools"],
+	"reply_to_person": ["Answering you", "Answered you"],
+	"execute_editor_script": ["Running code in the editor", "Ran code in the editor"],
+	"get_tiles": ["Looking at the tiles", "Looked at the tiles"],
+	"set_tiles": ["Placing tiles", "Placed tiles"],
+	"connect_signal": ["Connecting a signal", "Connected a signal"],
+	"move_node": ["Moving a node", "Moved a node"],
+	"rename_node": ["Renaming a node", "Renamed a node"],
+	"duplicate_node": ["Copying a node", "Copied a node"],
+	"press_input": ["Playing the game", "Played the game"],
+	"input_sequence": ["Playing the game", "Played the game"],
 }
 ## What OpenCode asks about, as a question to the person.
 const QUESTIONS := {
