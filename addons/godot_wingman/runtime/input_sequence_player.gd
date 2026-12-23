@@ -21,13 +21,15 @@ extends RefCounted
 
 const InputEventText := preload("../utils/input_event_text.gd")
 
-const DRAG_STEPS_PER_SECOND := 60
 const DEFAULT_CONDITION_TIMEOUT_SECONDS := 10.0
 
 var _tree: SceneTree
 var _viewport: Viewport
 ## Object whose methods wait_until expressions can call, like node("Player").
 var _expression_base: Object
+## Where the simulated mouse is, in viewport pixels, or null before its first move. Godot's
+## own get_mouse_position() is the person's pointer, which rests somewhere else.
+var _simulated_mouse_position: Variant = null
 
 
 func _init(tree: SceneTree, expression_base: Object = null) -> void:
@@ -156,8 +158,8 @@ func _send_input(description: String, pressed: bool, verb: String) -> String:
 			if not pressed:
 				event.axis_value = 0.0
 		elif event is InputEventMouseButton:
-			event.position = _viewport.get_mouse_position()
-			event.global_position = event.position
+			var mouse_position: Vector2 = _viewport.get_mouse_position() if _simulated_mouse_position == null else _simulated_mouse_position
+			_set_event_position(event, mouse_position)
 			event.pressed = pressed
 		else:
 			event.pressed = pressed
@@ -208,7 +210,7 @@ func _drag(drag: Variant) -> String:
 		return start_position
 	if end_position is String:
 		return end_position
-	var step_count := maxi(2, int(float(drag.get("seconds", 0.3)) * DRAG_STEPS_PER_SECOND))
+	var drag_milliseconds := maxf(float(drag.get("seconds", 0.3)) * 1000.0, 1.0)
 
 	_move_mouse(start_position, Vector2.ZERO, 0)
 	var press_event := InputEventMouseButton.new()
@@ -218,12 +220,19 @@ func _drag(drag: Variant) -> String:
 	Input.parse_input_event(press_event)
 	await _wait_frames(1)
 
+	# By the clock, not by frames: a fast screen draws more frames in the same time.
 	var previous_position: Vector2 = start_position
-	for step_number in range(1, step_count + 1):
-		var current_position: Vector2 = start_position.lerp(end_position, float(step_number) / step_count)
+	var start_milliseconds := Time.get_ticks_msec()
+	var progress := 0.0
+	var furthest_progress := 0.5  # The first move never jumps to the end: drag and drop needs two.
+	while progress < 1.0:
+		await _wait_frames(1)
+		progress = minf((Time.get_ticks_msec() - start_milliseconds) / drag_milliseconds, furthest_progress)
+		furthest_progress = 1.0
+		var current_position: Vector2 = start_position.lerp(end_position, progress)
 		_move_mouse(current_position, current_position - previous_position, MOUSE_BUTTON_MASK_LEFT)
 		previous_position = current_position
-		await _wait_frames(1)
+	await _wait_frames(1)
 
 	var release_event := InputEventMouseButton.new()
 	release_event.button_index = MOUSE_BUTTON_LEFT
@@ -250,6 +259,7 @@ func _move_mouse(viewport_position: Vector2, relative_motion: Vector2, button_ma
 	var motion_event := InputEventMouseMotion.new()
 	motion_event.relative = relative_motion
 	motion_event.button_mask = button_mask
+	_simulated_mouse_position = viewport_position
 	_set_event_position(motion_event, viewport_position)
 	Input.parse_input_event(motion_event)
 
