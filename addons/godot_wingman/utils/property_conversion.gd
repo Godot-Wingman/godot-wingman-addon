@@ -62,8 +62,8 @@ static func convert_for_property(object: Object, property_path: String, input: V
 
 	var property_type := ValueCodec.get_real_type(object, property_information)
 	var property_class := String(property_information.get("class_name", ""))
-	if property_type == TYPE_OBJECT and int(property_information.get("hint", 0)) == PROPERTY_HINT_RESOURCE_TYPE:
-		# For resources the accepted classes are in the hint, for example "Texture2D".
+	if property_type == TYPE_OBJECT and int(property_information.get("hint", 0)) in [PROPERTY_HINT_RESOURCE_TYPE, PROPERTY_HINT_NODE_TYPE]:
+		# The accepted classes are in the hint, for example "Texture2D" or "Label".
 		property_class = String(property_information.get("hint_string", ""))
 	if property_type == TYPE_ARRAY and input is Array:
 		return _convert_typed_array(property_information, input, object.get(property_path), scene_root)

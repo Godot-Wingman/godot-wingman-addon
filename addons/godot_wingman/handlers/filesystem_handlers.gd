@@ -384,7 +384,7 @@ func _mentions_uid(content: String, uids: PackedStringArray) -> bool:
 	return false
 
 
-## Scripts and shaders can also name a file next to them: preload("player.gd"), extends "../unit.gd".
+## Scripts and shaders can also name a file next to them: "player.gd", "../unit.gd".
 func _has_relative_reference(content: String, candidate_path: String, file_path: String) -> bool:
 	if not SCRIPT_EXTENSIONS.has(candidate_path.get_extension()):
 		return false

@@ -82,6 +82,7 @@ func _register_handlers() -> void:
 		"capture_frames": _capture_frames,
 		"list_ui_elements": _list_ui_elements,
 		"play_input": _play_input,
+		"stop_input": _stop_input,
 		"click_ui_element": _click_ui_element,
 		"wait_until": _wait_until,
 		"wait": _wait,
@@ -267,12 +268,16 @@ func _capture_frames(params: Dictionary) -> Variant:
 	var frame_count := clampi(int(params.get("count", 4)), 2, MAX_CAPTURED_FRAMES)
 	var interval_seconds := maxf(float(params.get("interval_seconds", 0.25)), 0.0)
 	var frames: Array = []
+	var start_milliseconds := 0
 	for frame_index in frame_count:
 		if frame_index > 0:
 			await get_tree().create_timer(interval_seconds, true, false, true).timeout
 		await RenderingServer.frame_post_draw
+		if frame_index == 0:
+			start_milliseconds = Time.get_ticks_msec()
+		var seconds := snappedf((Time.get_ticks_msec() - start_milliseconds) / 1000.0, 0.01)
 		var encoded := ImageEncoding.encode_bytes(get_viewport().get_texture().get_image(), params)
-		encoded["seconds"] = snappedf(frame_index * interval_seconds, 0.01)
+		encoded["seconds"] = seconds
 		frames.append(encoded)
 	return {"frames": frames, "viewport_size": var_to_str(get_viewport().get_visible_rect().size)}
 
@@ -409,6 +414,11 @@ func _play_input(params: Dictionary) -> Variant:
 	if outcome.has("error"):
 		return WingmanError.new(String(outcome.get("code", "INVALID_INPUT_STEP")), String(outcome["error"]), "", outcome.get("performed"))
 	return outcome
+
+
+func _stop_input(_params: Dictionary) -> Variant:
+	_input_player.stop()
+	return {}
 
 
 func _click_ui_element(params: Dictionary) -> Variant:

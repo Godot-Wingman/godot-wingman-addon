@@ -162,8 +162,10 @@ func _create_animation(params: Dictionary) -> Variant:
 		undo_redo.create_action("Create animation %s" % full_name, UndoRedo.MERGE_DISABLE, player)
 		undo_redo.add_do_method(player, "add_animation_library", StringName(library_name), new_library)
 		undo_redo.add_undo_method(player, "remove_animation_library", StringName(library_name))
-	if params.has("autoplay"):
-		undo_redo.add_do_property(player, "autoplay", full_name if bool(params["autoplay"]) else "")
+	var wants_autoplay := bool(params.get("autoplay", false))
+	# "autoplay": false is about this animation; another one that starts by itself stays.
+	if wants_autoplay or (params.has("autoplay") and player.autoplay == full_name):
+		undo_redo.add_do_property(player, "autoplay", full_name if wants_autoplay else "")
 		undo_redo.add_undo_property(player, "autoplay", player.autoplay)
 	undo_redo.commit_action()
 	_save_external_library(player, library_name)

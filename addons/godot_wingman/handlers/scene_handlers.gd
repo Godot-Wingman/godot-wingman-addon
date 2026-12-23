@@ -64,21 +64,31 @@ func _get_scene_tree(params: Dictionary) -> Variant:
 
 ## Writes one line per node, indented by depth: "Name (Class) script=... instance=...",
 ## up to the depth and size limits. Counts every node, listed or not.
-func _append_tree_lines(node: Node, scene_root: Node, depth: int, max_depth: int, tree_lines: Array[String], node_counts: Dictionary) -> void:
+func _append_tree_lines(node: Node, scene_root: Node, depth: int, max_depth: int, tree_lines: Array[String], node_counts: Dictionary, shown_parent_path := "") -> void:
 	node_counts["total"] += 1
 	var is_listed: bool = depth <= max_depth and node_counts["shown"] < MAX_TREE_NODES
 	if is_listed:
 		node_counts["shown"] += 1
-		tree_lines.append("  ".repeat(depth) + _describe_node_line(node, scene_root))
+		tree_lines.append("  ".repeat(depth) + shown_parent_path + _describe_node_line(node, scene_root))
 
-	var is_instanced_scene := node != scene_root and node.scene_file_path != ""
-	if is_instanced_scene and not scene_root.is_editable_instance(node):
-		return
-	var visible_children := node.get_children().filter(func(child: Node) -> bool: return _belongs_to_scene(child, scene_root))
+	var visible_children := _find_children_in_scene(node, scene_root)
 	if is_listed and depth == max_depth and not visible_children.is_empty():
 		tree_lines.append("  ".repeat(depth + 1) + "... %d children not shown" % visible_children.size())
 	for child in visible_children:
-		_append_tree_lines(child, scene_root, depth + 1, max_depth, tree_lines, node_counts)
+		var hidden_parent_path := "" if child.get_parent() == node else "%s/" % node.get_path_to(child.get_parent())
+		_append_tree_lines(child, scene_root, depth + 1, max_depth, tree_lines, node_counts, hidden_parent_path)
+
+
+## The children a person sees in the Scene dock. Also what was added here under a node that is
+## hidden inside an instanced scene, which the scene file does contain.
+func _find_children_in_scene(node: Node, scene_root: Node) -> Array[Node]:
+	var children_in_scene: Array[Node] = []
+	for child in node.get_children():
+		if _belongs_to_scene(child, scene_root):
+			children_in_scene.append(child)
+		else:
+			children_in_scene.append_array(_find_children_in_scene(child, scene_root))
+	return children_in_scene
 
 
 func _describe_node_line(node: Node, scene_root: Node) -> String:
@@ -238,6 +248,7 @@ func _add_node(params: Dictionary) -> Variant:
 	# Initial properties are set before the node enters the tree, so they need no undo step.
 	var initial_properties: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
 	var anchors_preset := -1
+	var values_in_world := {}  # "global_position" means something only when the node has its parent.
 	for property_path in initial_properties:
 		var conversion := PropertyEditing.convert_for_property(new_node, String(property_path), initial_properties[property_path], scene_root)
 		if not conversion["ok"]:
@@ -245,6 +256,9 @@ func _add_node(params: Dictionary) -> Variant:
 			return WingmanError.new("INVALID_PROPERTY", String(conversion["error"]))
 		if PropertyEditing.is_anchors_preset(new_node, String(property_path)):
 			anchors_preset = int(conversion["value"])
+			continue
+		if String(property_path).begins_with("global_"):
+			values_in_world[String(property_path)] = conversion["value"]
 			continue
 		new_node.set_indexed(NodePath(String(property_path)), conversion["value"])
 
@@ -256,6 +270,8 @@ func _add_node(params: Dictionary) -> Variant:
 	undo_redo.add_do_property(new_node, "owner", scene_root)
 	if anchors_preset >= 0:
 		PropertyEditing.add_anchors_preset(undo_redo, new_node, anchors_preset, initial_properties.has("size"))
+	for property_path: String in values_in_world:
+		undo_redo.add_do_method(new_node, "set_indexed", NodePath(property_path), values_in_world[property_path])
 	undo_redo.add_do_reference(new_node)
 	undo_redo.add_undo_method(parent, "remove_child", new_node)
 	undo_redo.commit_action()

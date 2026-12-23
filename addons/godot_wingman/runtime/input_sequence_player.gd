@@ -37,6 +37,9 @@ var _simulated_mouse_position: Variant = null
 ## event, so a game sees Shift + click or a drag with the button held.
 var _held_button_mask := 0
 var _held_modifiers := {}
+var _playing_count := 0
+## True after stop(), until every sequence that was playing has let go of its inputs.
+var _is_stopping := false
 
 
 func _init(tree: SceneTree, expression_base: Object = null) -> void:
@@ -45,11 +48,29 @@ func _init(tree: SceneTree, expression_base: Object = null) -> void:
 	_expression_base = expression_base
 
 
+## Ends the sequences that are playing now and lets go of their inputs.
+func stop() -> void:
+	_is_stopping = _playing_count > 0
+
+
 ## Plays every step and returns a log of what happened, or {"error": ...} on a bad step.
 func play(steps: Array) -> Dictionary:
+	while _is_stopping:
+		await _tree.process_frame
+	_playing_count += 1
+	var outcome := await _play_steps(steps)
+	_playing_count -= 1
+	if _playing_count == 0:
+		_is_stopping = false
+	return outcome
+
+
+func _play_steps(steps: Array) -> Dictionary:
 	var performed_steps: Array[String] = []
 	var held_inputs: Array[String] = []
 	for step_index in steps.size():
+		if _is_stopping:
+			break
 		var step: Variant = steps[step_index]
 		if not step is Dictionary:
 			await _release_all(held_inputs)
@@ -87,7 +108,7 @@ func _wait_until_condition(condition: String, timeout_seconds: float) -> String:
 	if expression.parse(condition, ["scene", "tree"]) != OK:
 		return "ERROR: could not parse '%s': %s" % [condition, expression.get_error_text()]
 	var start_milliseconds := Time.get_ticks_msec()
-	while (Time.get_ticks_msec() - start_milliseconds) / 1000.0 < timeout_seconds:
+	while (Time.get_ticks_msec() - start_milliseconds) / 1000.0 < timeout_seconds and not _is_stopping:
 		var value: Variant = expression.execute([_tree.current_scene, _tree], _expression_base, false)
 		if expression.has_execute_failed():
 			return "ERROR: '%s' failed: %s" % [condition, expression.get_error_text()]
@@ -227,7 +248,7 @@ func _drag(drag: Variant) -> String:
 	var start_milliseconds := Time.get_ticks_msec()
 	var progress := 0.0
 	var furthest_progress := 0.5  # The first move never jumps to the end: drag and drop needs two.
-	while progress < 1.0:
+	while progress < 1.0 and not _is_stopping:
 		await _wait_frames(1)
 		progress = minf((Time.get_ticks_msec() - start_milliseconds) / drag_milliseconds, furthest_progress)
 		furthest_progress = 1.0
@@ -242,6 +263,8 @@ func _drag(drag: Variant) -> String:
 
 func _type_text(text: String) -> String:
 	for character in text.replace("\r\n", "\n"):
+		if _is_stopping:
+			break
 		for pressed in [true, false]:
 			var key_event := InputEventKey.new()
 			key_event.pressed = pressed
@@ -309,8 +332,12 @@ func _read_position(value: Variant) -> Variant:
 func _wait_frames(frame_count: int) -> void:
 	for frame_index in maxi(frame_count, 0):
 		await _tree.process_frame
+		if _is_stopping:
+			return
 
 
-## Waits in game time; works while the game is paused too, because it counts real time.
+## Counts real time, so it works while the game is paused too.
 func _wait_seconds(seconds: float) -> void:
-	await _tree.create_timer(maxf(seconds, 0.0), true, false, true).timeout
+	var timer := _tree.create_timer(maxf(seconds, 0.0), true, false, true)
+	while timer.time_left > 0.0 and not _is_stopping:
+		await _tree.process_frame

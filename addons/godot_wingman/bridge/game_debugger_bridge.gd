@@ -119,6 +119,10 @@ func request(method_name: String, params: Dictionary, timeout_seconds: float) ->
 			)
 		if Time.get_ticks_msec() > deadline_milliseconds:
 			_answers_by_request_id.erase(request_id)
+			if method_name == "play_input":
+				# Nobody waits for the rest: without this the game would go on being played.
+				get_session(_active_session_id).send_message("%s:request" % CAPTURE_NAME, [_next_request_id, "stop_input", {}])
+				_next_request_id += 1
 			return _failure("GAME_TIMEOUT", "The game did not answer '%s' within %d seconds." % [method_name, int(timeout_seconds)], "The game may be frozen in a loop, or a breakpoint stopped it.")
 		await _scene_tree.process_frame
 
