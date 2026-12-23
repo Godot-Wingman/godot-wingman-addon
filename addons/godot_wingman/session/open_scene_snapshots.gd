@@ -36,6 +36,16 @@ static func read_unsaved_scenes(wanted_paths: Array[String]) -> Dictionary:
 	return texts
 
 
+## Paths of the open scenes with changes that are not on disk, also on Godot versions that do
+## not list them. There a binary scene (.scn) cannot be compared, so it is left out.
+static func get_unsaved_scene_paths() -> PackedStringArray:
+	if _can_ask_editor:
+		return PackedStringArray(EditorInterface.call("get_unsaved_scenes"))
+	var open_scenes: Array[String] = []
+	open_scenes.assign(EditorInterface.get_open_scenes())
+	return PackedStringArray(read_unsaved_scenes(open_scenes).keys())
+
+
 ## Open scenes that were never saved, by the name of their root: no checkpoint has them.
 static func get_never_saved_scenes() -> PackedStringArray:
 	var root_names := PackedStringArray()

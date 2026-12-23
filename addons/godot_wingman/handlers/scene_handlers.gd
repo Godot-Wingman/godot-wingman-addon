@@ -9,6 +9,7 @@ extends RefCounted
 const WingmanError := preload("../utils/wingman_error.gd")
 const ValueCodec := preload("../utils/value_codec.gd")
 const PropertyEditing := preload("../utils/property_editing.gd")
+const OpenSceneSnapshots := preload("../session/open_scene_snapshots.gd")
 
 const DEFAULT_TREE_DEPTH := 8
 const MAX_TREE_NODES := 600
@@ -184,8 +185,7 @@ func _close_scene(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
 	if scene_root == null:
 		return WingmanError.new("NO_OPEN_SCENE", "No scene is open.")
-	var unsaved_scenes: PackedStringArray = _context.call_editor_interface("get_unsaved_scenes", [], PackedStringArray())
-	var has_unsaved_changes := unsaved_scenes.has(scene_root.scene_file_path)
+	var has_unsaved_changes := OpenSceneSnapshots.get_unsaved_scene_paths().has(scene_root.scene_file_path)
 	if has_unsaved_changes and not bool(params.get("discard_changes", false)):
 		return WingmanError.new("UNSAVED_CHANGES", "The scene has unsaved changes.", "Save it with save_scene first, or pass discard_changes: true.")
 	var closed_path := scene_root.scene_file_path

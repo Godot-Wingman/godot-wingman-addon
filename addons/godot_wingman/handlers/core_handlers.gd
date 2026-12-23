@@ -9,6 +9,7 @@ const ConfirmationPrompt := preload("../ui/confirmation_prompt.gd")
 const ImageEncoding := preload("../utils/image_encoding.gd")
 const ScriptSource := preload("../utils/script_source.gd")
 const FrameWaiter := preload("../utils/frame_waiter.gd")
+const OpenSceneSnapshots := preload("../session/open_scene_snapshots.gd")
 
 const DEFAULT_LOG_LIMIT := 100
 const DEFAULT_SCREENSHOT_MAX_SIZE := 1280
@@ -50,7 +51,7 @@ func _get_editor_state(_params: Dictionary) -> Variant:
 		"edited_scene": scene_root.scene_file_path if scene_root != null else null,
 		"edited_scene_root": {"name": scene_root.name, "class": scene_root.get_class()} if scene_root != null else null,
 		"open_scenes": Array(EditorInterface.get_open_scenes()),
-		"unsaved_scenes": Array(_context.call_editor_interface("get_unsaved_scenes", [], PackedStringArray())),
+		"unsaved_scenes": Array(OpenSceneSnapshots.get_unsaved_scene_paths()),
 		"selected_nodes": selected_node_paths,
 		"is_playing": EditorInterface.is_playing_scene(),
 		"playing_scene": EditorInterface.get_playing_scene(),

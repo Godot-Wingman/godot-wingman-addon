@@ -96,8 +96,7 @@ func _write_file(params: Dictionary) -> Variant:
 		return WingmanError.new("USE_SCRIPT_TOOLS", "Use create_script or edit_script for scripts; they also check for errors.")
 	if ProjectPath.is_protected(file_path, _context.addon_directory):
 		return WingmanError.new("PROTECTED", "'%s' cannot be written with this tool." % file_path, "For project settings use set_project_settings.")
-	var unsaved_scenes: PackedStringArray = _context.call_editor_interface("get_unsaved_scenes", [], PackedStringArray())
-	if unsaved_scenes.has(file_path):
+	if OpenSceneSnapshots.get_unsaved_scene_paths().has(file_path):
 		return WingmanError.new("UNSAVED_CHANGES", "'%s' is open with unsaved changes." % file_path, "Save it with save_scene or close it first, or change it with the scene tools.")
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(file_path.get_base_dir()))
 	var file := FileAccess.open(file_path, FileAccess.WRITE)
