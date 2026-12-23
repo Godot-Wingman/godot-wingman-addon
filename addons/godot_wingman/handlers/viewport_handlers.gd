@@ -35,14 +35,33 @@ func _set_main_screen(params: Dictionary) -> Variant:
 	var screen_name := String(params.get("screen", ""))
 	if not MAIN_SCREENS.has(screen_name):
 		return WingmanError.new("UNKNOWN_SCREEN", "Unknown screen '%s'. Use one of: %s." % [screen_name, ", ".join(MAIN_SCREENS)])
+	# From Godot 4.8 on, the main screens are docks.
+	if EditorInterface.has_method("get_dock_by_name"):
+		return await _show_main_screen_dock(screen_name)
 	var shown_button := _find_main_screen_button(screen_name)
 	# Godot 4.7 renamed AssetLib to Asset Store.
 	if shown_button == null and screen_name == "AssetLib":
 		shown_button = _find_main_screen_button("Asset Store")
 	EditorInterface.set_main_screen_editor(shown_button.text if shown_button != null else screen_name)
 	if shown_button != null and not shown_button.button_pressed:
-		return WingmanError.new("SCREEN_NOT_SHOWN", "The editor did not switch to %s." % screen_name, "It may be switched off in this project's editor feature profile.")
+		return _screen_not_shown(screen_name)
 	return {"main_screen": screen_name}
+
+
+func _show_main_screen_dock(screen_name: String) -> Variant:
+	var dock_name := "Asset Store" if screen_name == "AssetLib" else screen_name
+	var dock: Control = EditorInterface.call("get_dock_by_name", dock_name)
+	if dock == null:
+		return _screen_not_shown(screen_name)
+	EditorInterface.set_main_screen_editor(dock_name)
+	await _context.get_scene_tree().process_frame
+	if not dock.is_visible_in_tree():
+		return _screen_not_shown(screen_name)
+	return {"main_screen": screen_name}
+
+
+func _screen_not_shown(screen_name: String) -> WingmanError:
+	return WingmanError.new("SCREEN_NOT_SHOWN", "The editor did not switch to %s." % screen_name, "It may be switched off in this project's editor feature profile.")
 
 
 func _find_main_screen_button(screen_name: String) -> Button:
