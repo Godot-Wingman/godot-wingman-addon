@@ -23,10 +23,10 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Godot-Wingman/godot-wingman/main/docs/images/gameplay.gif" alt="A demo game built with Godot Wingman: the player runs, jumps, collects coins and double-jumps over a gap" width="640">
+  <img src="https://raw.githubusercontent.com/Godot-Wingman/godot-wingman/main/docs/images/gameplay.gif" alt="A game played through Godot Wingman: the player crosses a town square, talks to a merchant and fells trees in a forest" width="640">
 </p>
 
-<p align="center"><sub>Game art: <a href="https://kenney.nl/assets/pixel-platformer">Pixel Platformer</a> by Kenney (CC0).</sub></p>
+<p align="center"><sub>The author's own game, played with key presses and clicks sent through Godot Wingman.</sub></p>
 
 ## How the two halves fit
 
