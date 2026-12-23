@@ -8,6 +8,7 @@ extends RefCounted
 ## Every GDScript change is checked by Godot's own parser and errors come back at once.
 
 const WingmanError := preload("../utils/wingman_error.gd")
+const ProjectPath := preload("../utils/project_path.gd")
 
 const SCRIPT_EXTENSIONS := ["gd", "cs"]
 const MAX_READ_LINES := 2000
@@ -41,12 +42,12 @@ func _create_script(params: Dictionary) -> Variant:
 		source_code = _make_template(script_path, base_type)
 
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(script_path.get_base_dir()))
-	var write_result: Variant = _write_script_source(script_path, source_code)
+	var write_result: Variant = write_script_source(script_path, source_code)
 	if write_result is WingmanError:
 		return write_result
 
 	var result := {"created": script_path}
-	result.merge(_check_script(script_path))
+	result.merge(check_script(script_path))
 	if params.has("attach_to"):
 		var attach_result: Variant = _attach_script({"node_path": params["attach_to"], "script_path": script_path})
 		if attach_result is WingmanError:
@@ -59,7 +60,7 @@ func _read_script(params: Dictionary) -> Variant:
 	var script_path := String(params.get("path", ""))
 	if not FileAccess.file_exists(script_path):
 		return WingmanError.new("FILE_NOT_FOUND", "No file at '%s'." % script_path)
-	var lines := FileAccess.get_file_as_string(script_path).split("\n")
+	var lines := FileAccess.get_file_as_string(script_path).replace("\r\n", "\n").split("\n")
 	var first_line := maxi(1, int(params.get("start_line", 1)))
 	var last_line := mini(lines.size(), int(params.get("end_line", first_line + MAX_READ_LINES - 1)))
 
@@ -77,12 +78,18 @@ func _edit_script(params: Dictionary) -> Variant:
 	var script_path := String(params.get("path", ""))
 	if not FileAccess.file_exists(script_path):
 		return WingmanError.new("FILE_NOT_FOUND", "No file at '%s'." % script_path)
-	var source_code := FileAccess.get_file_as_string(script_path)
+	var path_problem: Variant = _check_script_path(script_path)
+	if path_problem != null:
+		return path_problem
+	var original_source_code := FileAccess.get_file_as_string(script_path)
+	# Windows line endings are put back at the end; the AI writes and searches with "\n".
+	var has_windows_line_endings := original_source_code.contains("\r\n")
+	var source_code := original_source_code.replace("\r\n", "\n")
 	var new_source_code: String
 
 	if params.has("old_text"):
-		var old_text := String(params["old_text"])
-		var new_text := String(params.get("new_text", ""))
+		var old_text := String(params["old_text"]).replace("\r\n", "\n")
+		var new_text := String(params.get("new_text", "")).replace("\r\n", "\n")
 		var occurrence_count := source_code.count(old_text)
 		if old_text == "" or occurrence_count == 0:
 			return WingmanError.new("TEXT_NOT_FOUND", "old_text was not found in '%s'." % script_path, "Copy the text exactly, including tabs. Read the script with read_script first.")
@@ -95,26 +102,26 @@ func _edit_script(params: Dictionary) -> Variant:
 		var last_line := int(params.get("end_line", first_line))
 		if first_line < 1 or last_line < first_line - 1 or last_line > lines.size():
 			return WingmanError.new("INVALID_RANGE", "Lines %d-%d are outside the file (%d lines)." % [first_line, last_line, lines.size()])
-		var replacement_lines := String(params.get("new_text", "")).split("\n")
+		var replacement_lines := String(params.get("new_text", "")).replace("\r\n", "\n").split("\n")
 		var kept_before := lines.slice(0, first_line - 1)
 		var kept_after := lines.slice(last_line)
 		new_source_code = "\n".join(kept_before + replacement_lines + kept_after)
 	elif params.has("content"):
-		new_source_code = String(params["content"])
+		new_source_code = String(params["content"]).replace("\r\n", "\n")
 	else:
 		return WingmanError.new("NOTHING_TO_EDIT", "Pass old_text + new_text, start_line + end_line + new_text, or content.")
 
-	var write_result: Variant = _write_script_source(script_path, new_source_code)
+	var write_result: Variant = write_script_source(script_path, new_source_code.replace("\n", "\r\n") if has_windows_line_endings else new_source_code)
 	if write_result is WingmanError:
 		return write_result
 	var result := {"edited": script_path, "total_lines": new_source_code.count("\n") + 1}
-	result.merge(_check_script(script_path))
+	result.merge(check_script(script_path))
 	if bool(params.get("revert_on_error", false)) and result.get("valid", true) == false:
-		var revert_result: Variant = _write_script_source(script_path, source_code)
+		var revert_result: Variant = write_script_source(script_path, original_source_code)
 		if revert_result is WingmanError:
 			return revert_result
 		# Reload, so Godot no longer holds the broken code.
-		_check_script(script_path)
+		check_script(script_path)
 		result["total_lines"] = source_code.count("\n") + 1
 		result["reverted"] = true
 	return result
@@ -127,12 +134,12 @@ func _validate_script(params: Dictionary) -> Variant:
 	if not SCRIPT_EXTENSIONS.has(script_path.get_extension()):
 		return WingmanError.new("NOT_A_SCRIPT", "'%s' is not a script." % script_path, "Pass a .gd or .cs file.")
 	var result := {"path": script_path}
-	result.merge(_check_script(script_path))
+	result.merge(check_script(script_path))
 	return result
 
 
 func _attach_script(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", ".")))
+	var node: Variant = _context.find_node_to_change(String(params.get("node_path", ".")))
 	if node is WingmanError:
 		return node
 	var script_path: Variant = params.get("script_path")
@@ -152,6 +159,11 @@ func _attach_script(params: Dictionary) -> Variant:
 	undo_redo.create_action("Attach script to %s" % node.name)
 	undo_redo.add_do_method(node, "set_script", new_script)
 	undo_redo.add_undo_method(node, "set_script", node.get_script())
+	# The values of its exported variables go away with the script.
+	if node.get_script() != null:
+		for property in node.get_script().get_script_property_list():
+			if int(property["usage"]) & PROPERTY_USAGE_STORAGE != 0:
+				undo_redo.add_undo_property(node, property["name"], node.get(property["name"]))
 	undo_redo.commit_action()
 	return {"node": _context.describe_node_path(node), "script": script_path}
 
@@ -162,7 +174,9 @@ func _check_script_path(script_path: String) -> Variant:
 	if not script_path.begins_with("res://"):
 		return WingmanError.new("INVALID_PATH", "Script paths must start with res://, for example \"res://scripts/player.gd\".")
 	if not SCRIPT_EXTENSIONS.has(script_path.get_extension()):
-		return WingmanError.new("INVALID_EXTENSION", "Scripts must end with .gd (GDScript) or .cs (C#).")
+		return WingmanError.new("INVALID_EXTENSION", "Scripts must end with .gd (GDScript) or .cs (C#).", "Other text files are written with write_file, project settings with set_project_settings.")
+	if ProjectPath.is_protected(script_path, _context.addon_directory):
+		return WingmanError.new("PROTECTED", "'%s' belongs to Godot Wingman or to Godot and cannot be changed with this tool." % script_path)
 	if script_path.get_extension() == "cs" and not ClassDB.class_exists("CSharpScript"):
 		return WingmanError.new("NO_CSHARP", "This Godot editor is not the .NET build, so it cannot use C# scripts.", "Use GDScript, or open the project with the .NET (mono) build of Godot.")
 	return null
@@ -176,7 +190,7 @@ func _make_template(script_path: String, base_type: String) -> String:
 
 
 ## Saves the new source through the resource system so the editor sees it everywhere.
-func _write_script_source(script_path: String, source_code: String) -> Variant:
+func write_script_source(script_path: String, source_code: String) -> Variant:
 	var file := FileAccess.open(script_path, FileAccess.WRITE)
 	if file == null:
 		return WingmanError.new("WRITE_FAILED", "Could not write '%s': %s." % [script_path, error_string(FileAccess.get_open_error())])
@@ -209,7 +223,7 @@ func _update_open_script_editors(script_path: String, source_code: String) -> vo
 
 
 ## Reloads a GDScript and collects the parse errors Godot reports for it.
-func _check_script(script_path: String) -> Dictionary:
+func check_script(script_path: String) -> Dictionary:
 	if script_path.get_extension() != "gd":
 		return {"check": "C# is checked when the project is built (dotnet build or the editor's Build button)."}
 	var first_log_id: int = _context.get_next_log_id()

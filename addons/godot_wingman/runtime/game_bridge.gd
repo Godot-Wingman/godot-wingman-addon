@@ -12,6 +12,7 @@ const CAPTURE_NAME := "godot_wingman"
 const WingmanError := preload("../utils/wingman_error.gd")
 const NodeSearch := preload("../utils/node_search.gd")
 const ValueCodec := preload("../utils/value_codec.gd")
+const PropertyConversion := preload("../utils/property_conversion.gd")
 const ImageEncoding := preload("../utils/image_encoding.gd")
 const ScriptSource := preload("../utils/script_source.gd")
 const InputSequencePlayer := preload("input_sequence_player.gd")
@@ -41,6 +42,12 @@ func _ready() -> void:
 	# Keep answering while the game is paused.
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	_start_log_capture()
+	if DisplayServer.get_name() == "headless":
+		# Without a screen the window is 64 x 64, and clicks on the rest of the game are lost.
+		get_tree().root.size = Vector2i(
+			ProjectSettings.get_setting("display/window/size/viewport_width"),
+			ProjectSettings.get_setting("display/window/size/viewport_height")
+		)
 	_input_player = InputSequencePlayer.new(get_tree(), self)
 	_register_handlers()
 	EngineDebugger.register_message_capture(CAPTURE_NAME, _on_debugger_message)
@@ -280,9 +287,9 @@ func _list_ui_elements(params: Dictionary) -> Variant:
 			break
 		if not include_hidden and not control.is_visible_in_tree():
 			continue
-		var element := {"path": _describe_path(control), "class": control.get_class(), "rect": var_to_str(control.get_global_rect())}
+		var element := {"path": _describe_path(control), "class": control.get_class(), "rect": var_to_str(_rectangle_on_screen(control))}
 		if "text" in control and String(control.get("text")) != "":
-			element["text"] = String(control.get("text"))
+			element["text"] = _shown_text(control)
 		if control is BaseButton:
 			element["disabled"] = control.disabled
 		elements.append(element)
@@ -300,13 +307,9 @@ func _set_properties(params: Dictionary) -> Variant:
 	var changed := {}
 	var new_values: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
 	for property_path in new_values:
-		if not String(property_path).get_slice(":", 0) in node:
-			return WingmanError.new("INVALID_PROPERTY", "%s has no property '%s'." % [node.name, property_path], "Changed before this one: %s." % (", ".join(changed.keys()) if not changed.is_empty() else "nothing"))
-		var current_value: Variant = node.get_indexed(NodePath(String(property_path)))
-		var value_class: String = current_value.get_class() if current_value is Object else ""
-		var conversion := ValueCodec.from_json_value(new_values[property_path], typeof(current_value), value_class, get_tree().current_scene)
+		var conversion := PropertyConversion.convert_for_property(node, String(property_path), new_values[property_path], get_tree().current_scene)
 		if not conversion["ok"]:
-			return WingmanError.new("INVALID_VALUE", "%s: %s" % [property_path, conversion["error"]])
+			return WingmanError.new("INVALID_VALUE", "%s: %s" % [property_path, conversion["error"]], "Changed before this one: %s." % (", ".join(changed.keys()) if not changed.is_empty() else "nothing"))
 		node.set_indexed(NodePath(String(property_path)), conversion["value"])
 		changed[property_path] = ValueCodec.to_json_value(node.get_indexed(NodePath(String(property_path))))
 	return {"node": _describe_path(node), "changed": changed}
@@ -418,13 +421,51 @@ func _click_ui_element(params: Dictionary) -> Variant:
 	elif params.has("text"):
 		var wanted_text := String(params["text"]).to_lower()
 		for control in get_tree().root.find_children("*", "Control", true, false):
-			if control.is_visible_in_tree() and "text" in control and String(control.get("text")).to_lower() == wanted_text:
-				target = control
-				break
+			if control.is_visible_in_tree() and "text" in control and wanted_text in [_shown_text(control).to_lower(), String(control.get("text")).to_lower()]:
+				# A title can have the same text as the button below it: the button is meant.
+				if target == null or control is BaseButton:
+					target = control
+				if target is BaseButton:
+					break
 	if target == null:
 		return WingmanError.new("UI_ELEMENT_NOT_FOUND", "No visible control matches.", "Use list_ui_elements to see the controls and their text.")
-	var center := target.get_global_rect().get_center()
+	if not target.is_visible_in_tree():
+		return WingmanError.new("UI_ELEMENT_HIDDEN", "%s is hidden, so nobody can click it." % _describe_path(target), "Open the menu or page it is on first.")
+	if target is BaseButton and target.disabled:
+		return WingmanError.new("UI_ELEMENT_DISABLED", "%s is disabled, so a click does nothing." % _describe_path(target))
+	var center := _rectangle_on_screen(target).get_center()
+	if not get_tree().root.get_visible_rect().has_point(center):
+		return WingmanError.new("UI_ELEMENT_OFF_SCREEN", "The middle of %s is outside the screen, at (%d, %d)." % [_describe_path(target), center.x, center.y], "Scroll to it or move the view first.")
+	var covering_control := await _find_control_in_front(target, center)
+	if covering_control != null:
+		return WingmanError.new("UI_ELEMENT_COVERED", "%s is behind %s, which would get the click." % [_describe_path(target), _describe_path(covering_control)], "Close what is in front of it first.")
 	return await _input_player.play([{"mouse_click": [center.x, center.y]}])
+
+
+## What a person reads on a control: its text in the game's language.
+func _shown_text(control: Control) -> String:
+	return control.atr(String(control.get("text"))) if control is Button or control is Label else String(control.get("text"))
+
+
+## The control that would get a click at `center` instead of `target`, or null.
+func _find_control_in_front(target: Control, center: Vector2) -> Control:
+	var hovered: Control = null
+	# More than once, because the person's own mouse can move in between.
+	for attempt in 3:
+		await _input_player.play([{"mouse_move": [center.x, center.y]}, {"wait_frames": 1}])
+		if not is_instance_valid(target):
+			return null
+		hovered = target.get_viewport().gui_get_hovered_control()
+		if hovered == null or hovered == target or hovered.is_ancestor_of(target) or target.is_ancestor_of(hovered):
+			return null
+	return hovered
+
+
+## Where a control is in the picture of the game: get_global_rect() leaves out the camera,
+## moved or scaled CanvasLayers and the place of a SubViewport.
+func _rectangle_on_screen(control: Control) -> Rect2:
+	var to_window := control.get_viewport().get_screen_transform() * control.get_global_transform_with_canvas()
+	return get_tree().root.get_screen_transform().affine_inverse() * to_window * Rect2(Vector2.ZERO, control.size)
 
 
 ## Waits until a GDScript expression is true, checking every frame. The expression can

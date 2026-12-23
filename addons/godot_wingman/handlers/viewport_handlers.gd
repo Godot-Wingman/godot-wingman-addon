@@ -35,8 +35,21 @@ func _set_main_screen(params: Dictionary) -> Variant:
 	var screen_name := String(params.get("screen", ""))
 	if not MAIN_SCREENS.has(screen_name):
 		return WingmanError.new("UNKNOWN_SCREEN", "Unknown screen '%s'. Use one of: %s." % [screen_name, ", ".join(MAIN_SCREENS)])
-	EditorInterface.set_main_screen_editor(screen_name)
+	var shown_button := _find_main_screen_button(screen_name)
+	# Godot 4.7 renamed AssetLib to Asset Store.
+	if shown_button == null and screen_name == "AssetLib":
+		shown_button = _find_main_screen_button("Asset Store")
+	EditorInterface.set_main_screen_editor(shown_button.text if shown_button != null else screen_name)
+	if shown_button != null and not shown_button.button_pressed:
+		return WingmanError.new("SCREEN_NOT_SHOWN", "The editor did not switch to %s." % screen_name, "It may be switched off in this project's editor feature profile.")
 	return {"main_screen": screen_name}
+
+
+func _find_main_screen_button(screen_name: String) -> Button:
+	for button: Button in EditorInterface.get_base_control().find_children("*", "Button", true, false):
+		if button.toggle_mode and button.text == screen_name and button.get_parent().get_child_count() >= 3:
+			return button
+	return null
 
 
 func _render_view(params: Dictionary) -> Variant:

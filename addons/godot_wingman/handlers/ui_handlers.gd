@@ -43,7 +43,6 @@ const THEME_OVERRIDE_PREFIXES := {
 	"styles": "theme_override_styles/",
 	"icons": "theme_override_icons/",
 }
-const LAYOUT_PROPERTIES := ["anchor_left", "anchor_top", "anchor_right", "anchor_bottom", "offset_left", "offset_top", "offset_right", "offset_bottom", "grow_horizontal", "grow_vertical"]
 const MAXIMUM_LAYOUT_LINES := 300
 
 var _context: RefCounted
@@ -87,7 +86,7 @@ func _describe_controls(node: Node, depth: int, screen_size: Vector2, layout_lin
 	var child_depth := depth
 	if node is Control:
 		var control: Control = node
-		var rectangle := control.get_global_rect()
+		var rectangle := _rectangle_on_screen(control)
 		var line := "%s%s (%s) rect=(%d, %d, %d x %d)" % ["  ".repeat(depth), _context.describe_node_path(control), control.get_class(), rectangle.position.x, rectangle.position.y, rectangle.size.x, rectangle.size.y]
 		var in_container := control.get_parent() is Container
 		if in_container:
@@ -128,7 +127,7 @@ func _set_layout_preset(params: Dictionary) -> Variant:
 	var node_paths: Array = params.get("node_paths", []) if params.get("node_paths") is Array else []
 	var controls: Array[Control] = []
 	for node_path: Variant in node_paths:
-		var node: Variant = _context.find_node_in_edited_scene(String(node_path))
+		var node: Variant = _context.find_node_to_change(String(node_path))
 		if node is WingmanError:
 			return node
 		if not node is Control:
@@ -145,13 +144,13 @@ func _set_layout_preset(params: Dictionary) -> Variant:
 		var values_before := _read_layout(control)
 		control.set_anchors_and_offsets_preset(LAYOUT_PRESETS[preset_name][0], resize_mode, margin)
 		var values_after := _read_layout(control)
-		for property_name in LAYOUT_PROPERTIES:
+		for property_name in PropertyEditing.LAYOUT_PROPERTIES:
 			undo_redo.add_do_property(control, property_name, values_after[property_name])
 			undo_redo.add_undo_property(control, property_name, values_before[property_name])
 	undo_redo.commit_action()
 	var changed: Array[String] = []
 	for control in controls:
-		var rectangle := control.get_global_rect()
+		var rectangle := _rectangle_on_screen(control)
 		changed.append("%s rect=(%d, %d, %d x %d)" % [_context.describe_node_path(control), rectangle.position.x, rectangle.position.y, rectangle.size.x, rectangle.size.y])
 	return {"preset": preset_name, "changed": changed}
 
@@ -159,7 +158,7 @@ func _set_layout_preset(params: Dictionary) -> Variant:
 ## Theme overrides change one look item of one control (its font color, a margin, the
 ## panel style...) without a Theme resource. null removes an override.
 func _set_theme_overrides(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	var node: Variant = _context.find_node_to_change(String(params.get("node_path", "")))
 	if node is WingmanError:
 		return node
 	if not node is Control:
@@ -203,7 +202,7 @@ func _list_theme_items(control: Control, prefix: String) -> Array[String]:
 ## works for any nodes.
 func _build_ui(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
-	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	var parent: Variant = _context.find_node_to_change(String(params.get("parent_path", ".")))
 	if parent is WingmanError:
 		return parent
 	var descriptions: Array = params.get("nodes", []) if params.get("nodes") is Array else []
@@ -259,8 +258,9 @@ func _build_node(description: Variant, scene_root: Node, created_nodes: Array[No
 	for property_path in property_values:
 		var conversion := PropertyEditing.convert_for_property(node, String(property_path), property_values[property_path], scene_root)
 		if not conversion["ok"]:
+			var property_error := WingmanError.new("INVALID_PROPERTY", "%s (%s): %s" % [location, node.name, conversion["error"]])
 			node.free()
-			return WingmanError.new("INVALID_PROPERTY", "%s (%s): %s" % [location, node.name, conversion["error"]])
+			return property_error
 		if PropertyEditing.is_anchors_preset(node, String(property_path)):
 			var resize_mode := Control.PRESET_MODE_KEEP_SIZE if property_values.has("size") else Control.PRESET_MODE_MINSIZE
 			presets_to_apply.append([node, int(conversion["value"]), resize_mode, 0])
@@ -271,8 +271,9 @@ func _build_node(description: Variant, scene_root: Node, created_nodes: Array[No
 	if description.has("layout_preset"):
 		var preset_name := String(description["layout_preset"])
 		if not LAYOUT_PRESETS.has(preset_name) or not node is Control:
+			var preset_error := WingmanError.new("INVALID_PRESET", "%s (%s): layout_preset '%s' needs a Control and one of: %s." % [location, node.name, preset_name, ", ".join(LAYOUT_PRESETS.keys())])
 			node.free()
-			return WingmanError.new("INVALID_PRESET", "%s (%s): layout_preset '%s' needs a Control and one of: %s." % [location, node.name, preset_name, ", ".join(LAYOUT_PRESETS.keys())])
+			return preset_error
 		presets_to_apply.append([node, LAYOUT_PRESETS[preset_name][0], RESIZE_MODES.get(String(description.get("resize_mode", "minsize")), Control.PRESET_MODE_MINSIZE), int(description.get("margin", 0))])
 
 	var children: Array = description.get("children", []) if description.get("children") is Array else []
@@ -285,9 +286,14 @@ func _build_node(description: Variant, scene_root: Node, created_nodes: Array[No
 	return node
 
 
+## Where the player sees a control: get_global_rect() leaves out a moved or scaled CanvasLayer.
+func _rectangle_on_screen(control: Control) -> Rect2:
+	return control.get_global_transform_with_canvas() * Rect2(Vector2.ZERO, control.size)
+
+
 func _read_layout(control: Control) -> Dictionary:
 	var values := {}
-	for property_name in LAYOUT_PROPERTIES:
+	for property_name in PropertyEditing.LAYOUT_PROPERTIES:
 		values[property_name] = control.get(property_name)
 	return values
 

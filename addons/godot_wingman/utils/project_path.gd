@@ -42,6 +42,23 @@ static func resolve(path: String) -> String:
 	return "res://" + "/".join(parts) + inner_resource
 
 
+## The path with the letters the file really has. Windows and macOS also find "Player.gd" as
+## "player.gd", but the scenes and scripts that use it name it one way.
+static func to_real_case(path: String) -> String:
+	if not path.begins_with("res://") or not (FileAccess.file_exists(path) or DirAccess.dir_exists_absolute(path)):
+		return path
+	var real_path := "res://"
+	for part in path.trim_prefix("res://").split("/", false):
+		var names := DirAccess.get_files_at(real_path) + DirAccess.get_directories_at(real_path)
+		var real_name := part
+		if not names.has(part):
+			for name in names:
+				if name.to_lower() == part.to_lower():
+					real_name = name
+		real_path = real_path.path_join(real_name)
+	return real_path
+
+
 ## True for what no file tool may change: the project file, this addon, its checkpoints
 ## and Godot's own folder. Case is ignored, as Windows and macOS do.
 static func is_protected(path: String, addon_directory: String) -> bool:

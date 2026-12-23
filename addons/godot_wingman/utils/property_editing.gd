@@ -1,90 +1,14 @@
 @tool
-extends RefCounted
+extends "property_conversion.gd"
 ## Reading and changing properties of nodes and resources, the way the inspector does.
 ##
 ## Shared by the inspector tools, add_node (initial properties) and batch edits.
 ## Every change goes through the editor's undo history.
 
-const ValueCodec := preload("value_codec.gd")
-
-## Property lists also contain group and category headers; those are not properties.
-const HEADER_USAGE_FLAGS := PROPERTY_USAGE_CATEGORY | PROPERTY_USAGE_GROUP | PROPERTY_USAGE_SUBGROUP
-
-
-## The property description from get_property_list(), or an empty Dictionary.
-## For a path like "position:x" or "material:albedo_color" the first part is used.
-static func find_property_information(object: Object, property_path: String) -> Dictionary:
-	var base_property_name := property_path.get_slice(":", 0)
-	for property in object.get_property_list():
-		if property["name"] == base_property_name:
-			return property
-	return {}
-
-
-## Properties a person can see in the inspector.
-static func list_inspector_properties(object: Object) -> Array[Dictionary]:
-	var properties: Array[Dictionary] = []
-	for property in object.get_property_list():
-		var usage := int(property["usage"])
-		if usage & HEADER_USAGE_FLAGS != 0 or usage & PROPERTY_USAGE_EDITOR == 0:
-			continue
-		properties.append(property)
-	return properties
-
-
-## Converts a JSON value into the type of the property. Returns {"ok", "value"} or {"ok": false, "error"}.
-static func convert_for_property(object: Object, property_path: String, input: Variant, scene_root: Node) -> Dictionary:
-	if property_path.contains(":"):
-		# A sub-property like "position:x" or "material:albedo_color": its current value tells the type.
-		var current_value: Variant = object.get_indexed(NodePath(property_path))
-		var value_class: String = current_value.get_class() if current_value is Object else ""
-		return ValueCodec.from_json_value(input, typeof(current_value), value_class, scene_root)
-
-	var property_information := find_property_information(object, property_path)
-	if property_information.is_empty():
-		if property_path.begins_with("metadata/"):
-			return ValueCodec.from_json_value(input, TYPE_NIL, "", scene_root)
-		return {"ok": false, "error": "%s has no property '%s'.%s" % [object.get_class(), property_path, suggest_property_names(object, property_path)]}
-
-	var property_type := ValueCodec.get_real_type(object, property_information)
-	var property_class := String(property_information.get("class_name", ""))
-	if property_type == TYPE_OBJECT and int(property_information.get("hint", 0)) == PROPERTY_HINT_RESOURCE_TYPE:
-		# For resources the accepted classes are in the hint, for example "Texture2D".
-		property_class = String(property_information.get("hint_string", ""))
-	if property_type == TYPE_ARRAY and input is Array:
-		return _convert_typed_array(property_information, input, object.get(property_path), scene_root)
-	return ValueCodec.from_json_value(input, property_type, property_class, scene_root)
-
-
-## For `@export var spots: Array[Vector2]`. Godot ignores a list with items of another type without
-## a word, so they are converted one by one. The hint is "Vector2" or "24/17:PackedScene" (type/hint:class).
-static func _convert_typed_array(property_information: Dictionary, input: Array, current_value: Variant, scene_root: Node) -> Dictionary:
-	var hint_string := String(property_information.get("hint_string", ""))
-	var item_type := TYPE_NIL
-	var item_class := ""
-	match int(property_information.get("hint", PROPERTY_HINT_NONE)):
-		PROPERTY_HINT_TYPE_STRING:
-			item_type = int(hint_string.get_slice(":", 0).get_slice("/", 0)) as Variant.Type
-			item_class = hint_string.get_slice(":", 1) if hint_string.contains(":") else ""
-		PROPERTY_HINT_ARRAY_TYPE:
-			item_class = hint_string
-			item_type = TYPE_OBJECT if hint_string != "" else TYPE_NIL
-			for candidate_type in range(TYPE_BOOL, TYPE_MAX):
-				if type_string(candidate_type) == hint_string:
-					item_type = candidate_type as Variant.Type
-	if item_type == TYPE_NIL or item_type == TYPE_ARRAY:
-		return {"ok": true, "value": input}
-	var conversion := ValueCodec.parse_items(input, item_type, item_class if item_type == TYPE_OBJECT else "", scene_root)
-	if not conversion["ok"]:
-		return conversion
-	if current_value is Array and current_value.is_typed():
-		# Also right for classes that are scripts, which the hint only names.
-		conversion["value"] = Array(conversion["value"], current_value.get_typed_builtin(), current_value.get_typed_class_name(), current_value.get_typed_script())
-	elif item_type != TYPE_OBJECT:
-		conversion["value"] = Array(conversion["value"], item_type, "", null)
-	elif ClassDB.class_exists(item_class):
-		conversion["value"] = Array(conversion["value"], TYPE_OBJECT, item_class, null)
-	return conversion
+## In this order, because setting an anchor can push the opposite one.
+const LAYOUT_PROPERTIES := ["anchor_left", "anchor_top", "anchor_right", "anchor_bottom", "offset_left", "offset_top", "offset_right", "offset_bottom", "grow_horizontal", "grow_vertical"]
+## What a container decides for the controls in it.
+const PROPERTIES_SET_BY_CONTAINER := ["position", "size", "global_position", "anchors_preset", "anchor_left", "anchor_top", "anchor_right", "anchor_bottom", "offset_left", "offset_top", "offset_right", "offset_bottom"]
 
 
 ## True for `anchors_preset` of a control. Setting it like other properties does nothing in many
@@ -100,14 +24,18 @@ static func add_anchors_preset(undo_redo: EditorUndoRedoManager, control: Contro
 
 
 ## Sets several properties as one undoable action. Nothing changes if any value is invalid.
-## Returns {"changed": {name: new value}} or {"errors": [...]}.
+## `saves_file`: `object` is a resource file, which is written with every step, also by undo.
+## Returns {"changed": {name: new value}}, sometimes with a "note", or {"errors": [...]}.
 static func set_properties_with_undo(
-	object: Object, new_values: Dictionary, undo_redo: EditorUndoRedoManager, scene_root: Node, action_name: String
+	object: Object, new_values: Dictionary, undo_redo: EditorUndoRedoManager, scene_root: Node, action_name: String, saves_file := false
 ) -> Dictionary:
+	# "shape" before "shape:radius", in whatever order they were written.
+	var whole_paths := new_values.keys().filter(func(path: Variant) -> bool: return not String(path).contains(":"))
+	var sub_paths := new_values.keys().filter(func(path: Variant) -> bool: return String(path).contains(":"))
 	var converted_values := {}
 	var errors: Array[String] = []
-	for property_path in new_values:
-		var conversion := convert_for_property(object, String(property_path), new_values[property_path], scene_root)
+	for property_path in whole_paths + sub_paths:
+		var conversion := convert_for_property(object, String(property_path), new_values[property_path], scene_root, converted_values)
 		if conversion["ok"]:
 			converted_values[String(property_path)] = conversion["value"]
 		else:
@@ -116,24 +44,51 @@ static func set_properties_with_undo(
 		return {"errors": errors}
 
 	undo_redo.create_action(action_name, UndoRedo.MERGE_DISABLE, object)
-	for property_path in converted_values:
+	# Undo runs in this order too: first what changed inside a value that is new itself, while it
+	# is still there, then the values.
+	for property_path: String in sub_paths:
+		var new_holder: Variant = converted_values.get(property_path.get_slice(":", 0))
+		if new_holder is Object:
+			var path_in_holder := NodePath(property_path.substr(property_path.find(":") + 1))
+			undo_redo.add_undo_method(object, "set_indexed", NodePath(property_path), new_holder.get_indexed(path_in_holder))
+	for property_path: String in converted_values:
 		if is_anchors_preset(object, property_path):
 			continue
-		var old_value: Variant = object.get_indexed(NodePath(property_path))
 		undo_redo.add_do_method(object, "set_indexed", NodePath(property_path), converted_values[property_path])
-		undo_redo.add_undo_method(object, "set_indexed", NodePath(property_path), old_value)
+		if not (property_path.contains(":") and converted_values.has(property_path.get_slice(":", 0))):
+			undo_redo.add_undo_method(object, "set_indexed", NodePath(property_path), object.get_indexed(NodePath(property_path)))
 	# After the other values: a text or a size decides where the middle is.
 	if converted_values.has("anchors_preset") and object is Control:
 		add_anchors_preset(undo_redo, object, int(converted_values["anchors_preset"]), converted_values.has("size"))
-		for side: Side in [SIDE_LEFT, SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM]:
-			undo_redo.add_undo_method(object, "set_anchor", side, object.get_anchor(side), true, false)
-			undo_redo.add_undo_method(object, "set_offset", side, object.get_offset(side))
+		for layout_property: String in LAYOUT_PROPERTIES:
+			undo_redo.add_undo_property(object, layout_property, object.get(layout_property))
+	if saves_file:
+		undo_redo.add_do_method(ResourceSaver, "save", object)
+		undo_redo.add_undo_method(ResourceSaver, "save", object)
 	undo_redo.commit_action()
 
 	var changed := {}
-	for property_path in converted_values:
-		changed[property_path] = ValueCodec.to_json_value(object.get_indexed(NodePath(property_path)), scene_root)
-	return {"changed": changed}
+	for property_path in new_values:
+		changed[String(property_path)] = ValueCodec.to_json_value(object.get_indexed(NodePath(String(property_path))), scene_root)
+	var result := {"changed": changed}
+	if object is Control and object.get_parent() is Container:
+		var lost_properties := new_values.keys().filter(func(path: Variant) -> bool: return PROPERTIES_SET_BY_CONTAINER.has(String(path).get_slice(":", 0)))
+		if not lost_properties.is_empty():
+			result["note"] = "%s is inside a %s, which places it, so %s will not stay. Use custom_minimum_size and size_flags_horizontal / size_flags_vertical." % [object.name, object.get_parent().get_class(), ", ".join(lost_properties)]
+	return result
+
+
+## The default of a property, also for a path like "shape:radius" or "position:x".
+static func get_default_for_path(object: Object, property_path: String) -> Variant:
+	if not property_path.contains(":"):
+		return get_default_value(object, property_path)
+	var place := find_sub_property(object, property_path)
+	if place.has("error"):
+		return null
+	if place["holder"] is Object:
+		return get_default_value(place["holder"], place["name"])
+	var default_of_whole: Variant = get_default_for_path(object, property_path.left(property_path.rfind(":")))
+	return default_of_whole[place["name"]] if MEMBERS_OF_TYPE.get(typeof(default_of_whole), []).has(place["name"]) else null
 
 
 ## The value a property has when nobody changed it, or null when unknown.
@@ -172,27 +127,6 @@ static func describe_type(property_information: Dictionary) -> String:
 		# Only real limits are useful; "-99999,99999,or_greater" just means "any number".
 		return "%s (range %s to %s)" % [type_name, hint_string.get_slice(",", 0), hint_string.get_slice(",", 1)]
 	return type_name
-
-
-static func suggest_property_names(object: Object, wrong_name: String) -> String:
-	var search_word := wrong_name.get_slice(":", 0).to_lower()
-	# Score every property name by how similar it is (catches typos like "postion")
-	# and whether one name contains the other (catches "color" -> "modulate_color").
-	var scored_candidates: Array = []
-	for property in list_inspector_properties(object):
-		var candidate := String(property["name"])
-		var similarity := candidate.to_lower().similarity(search_word)
-		if candidate.to_lower().contains(search_word) or search_word.contains(candidate.to_lower()):
-			similarity += 0.5
-		if similarity >= 0.5:
-			scored_candidates.append([similarity, candidate])
-	if scored_candidates.is_empty():
-		return " Use get_properties to see all properties."
-	scored_candidates.sort_custom(func(first: Array, second: Array) -> bool: return first[0] > second[0])
-	var suggestions: Array[String] = []
-	for scored_candidate in scored_candidates.slice(0, 6):
-		suggestions.append(scored_candidate[1])
-	return " Did you mean: %s?" % ", ".join(suggestions)
 
 
 static func _class_declares_property(class_name_text: String, property_name: String) -> bool:

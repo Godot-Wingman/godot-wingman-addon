@@ -8,6 +8,10 @@ const ValueCodec := preload("../utils/value_codec.gd")
 const InputEventText := preload("../utils/input_event_text.gd")
 const ProjectPath := preload("../utils/project_path.gd")
 
+## Godot numbers its own settings below this and the project's settings above it.
+const FIRST_OWN_SETTING_ORDER := 1 << 16
+## Like "All Devices" in the Input Map window; without it only the first gamepad would work.
+const ALL_DEVICES := -1
 const INPUT_SETTING_PREFIX := "input/"
 const AUTOLOAD_SETTING_PREFIX := "autoload/"
 const DEFAULT_INPUT_DEADZONE := 0.2
@@ -66,18 +70,32 @@ func _set_project_settings(params: Dictionary) -> Variant:
 	var new_settings: Variant = params.get("settings", {})
 	if not new_settings is Dictionary or new_settings.is_empty():
 		return WingmanError.new("NO_SETTINGS", "settings must be an object like {\"display/window/size/viewport_width\": 1280}.")
-	var changed := {}
+	# Everything is checked first, so a bad value changes nothing.
+	var converted_values := {}
+	var unknown_names: Array[String] = []
 	for setting_name in new_settings:
 		var current_value: Variant = ProjectSettings.get_setting(setting_name) if ProjectSettings.has_setting(setting_name) else null
-		var conversion := ValueCodec.from_json_value(new_settings[setting_name], typeof(current_value) if current_value != null else TYPE_NIL)
+		if current_value == null:
+			converted_values[setting_name] = ValueCodec.parse_plain_value(new_settings[setting_name])
+			# "size/width.mobile" is the setting "size/width" for one platform.
+			if not ProjectSettings.has_setting(String(setting_name).get_slice(".", 0)):
+				unknown_names.append(String(setting_name))
+			continue
+		var conversion := ValueCodec.from_json_value(new_settings[setting_name], typeof(current_value))
 		if not conversion["ok"]:
 			return WingmanError.new("INVALID_VALUE", "%s: %s" % [setting_name, conversion["error"]])
-		ProjectSettings.set_setting(setting_name, conversion["value"])
-		changed[setting_name] = ValueCodec.to_json_value(conversion["value"])
+		converted_values[setting_name] = conversion["value"]
+	var changed := {}
+	for setting_name in converted_values:
+		ProjectSettings.set_setting(setting_name, converted_values[setting_name])
+		changed[setting_name] = ValueCodec.to_json_value(converted_values[setting_name])
 	var save_error := ProjectSettings.save()
 	if save_error != OK:
 		return WingmanError.new("SAVE_FAILED", "Could not save project.godot: %s." % error_string(save_error))
-	return {"changed": changed, "note": "Saved to project.godot. Some settings (window size, rendering) apply the next time the game starts."}
+	var result := {"changed": changed, "note": "Saved to project.godot. Some settings (window size, rendering) apply the next time the game starts."}
+	if not unknown_names.is_empty():
+		result["warning"] = "Godot has no setting named %s, so only your own scripts can read it. If one of Godot's settings was meant, look up its name with get_project_settings and a prefix." % ", ".join(unknown_names)
+	return result
 
 #endregion
 
@@ -115,6 +133,7 @@ func _set_input_action(params: Dictionary) -> Variant:
 		var parsed: Variant = InputEventText.parse(String(description))
 		if parsed is String:
 			return WingmanError.new("INVALID_EVENT", parsed)
+		parsed.device = ALL_DEVICES
 		events.append(parsed)
 
 	ProjectSettings.set_setting(INPUT_SETTING_PREFIX + action_name, {
@@ -131,6 +150,8 @@ func _remove_input_action(params: Dictionary) -> Variant:
 	var setting_name := INPUT_SETTING_PREFIX + String(params.get("name", ""))
 	if not ProjectSettings.has_setting(setting_name):
 		return WingmanError.new("ACTION_NOT_FOUND", "No input action named '%s'." % params.get("name", ""))
+	if ProjectSettings.get_order(setting_name) < FIRST_OWN_SETTING_ORDER:
+		return WingmanError.new("BUILT_IN_ACTION", "'%s' is one of Godot's own actions; a game always has it." % params.get("name", ""), "To switch it off, give it no events: set_input_action with events: [].")
 	ProjectSettings.clear(setting_name)
 	ProjectSettings.save()
 	return {"removed": params.get("name")}
@@ -164,8 +185,30 @@ func _add_autoload(params: Dictionary) -> Variant:
 		return WingmanError.new("INVALID_NAME", "'%s' is not a valid autoload name. Use a name like GameState." % autoload_name)
 	if not ResourceLoader.exists(autoload_path):
 		return WingmanError.new("FILE_NOT_FOUND", "No script or scene at '%s'." % autoload_path)
+	var class_problem := _find_autoload_problem(autoload_name, autoload_path)
+	if class_problem != null:
+		return class_problem
 	_context.plugin.add_autoload_singleton(autoload_name, autoload_path)
+	if not ProjectSettings.has_setting(AUTOLOAD_SETTING_PREFIX + autoload_name):
+		return WingmanError.new("AUTOLOAD_NOT_ADDED", "Godot did not add the autoload '%s'." % autoload_name, "Read get_logs with levels [\"error\"] to see why.")
 	return {"added": autoload_name, "path": autoload_path, "note": "Available in every scene as %s when the game runs." % autoload_name}
+
+
+## Godot shows a window, or only a message when the game starts, for these.
+func _find_autoload_problem(autoload_name: String, autoload_path: String) -> WingmanError:
+	var resource := load(autoload_path)
+	if not resource is Script and not resource is PackedScene:
+		return WingmanError.new("NOT_AN_AUTOLOAD", "'%s' is neither a script nor a scene." % autoload_path)
+	if resource is Script:
+		var base_class := String(resource.get_instance_base_type())
+		if base_class == "" or not ClassDB.is_parent_class(base_class, "Node"):
+			return WingmanError.new("NOT_A_NODE", "The script '%s' extends %s; an autoload must be a node." % [autoload_path, base_class if base_class != "" else "nothing that works"], "Make it extend Node. A class without a node works everywhere without an autoload: give it a class_name and static functions.")
+	var is_script_class := ProjectSettings.get_global_class_list().any(func(global_class: Dictionary) -> bool: return String(global_class["class"]) == autoload_name)
+	if is_script_class or (resource is Script and String(resource.get_global_name()) == autoload_name):
+		return WingmanError.new("NAME_IS_A_CLASS", "'%s' is already the class_name of a script, and Godot allows the name only once." % autoload_name, "Remove the class_name line from the script (an autoload is known everywhere by its own name), or choose another name.")
+	if ClassDB.class_exists(autoload_name) or Engine.has_singleton(autoload_name):
+		return WingmanError.new("NAME_IS_A_CLASS", "'%s' is the name of a class of Godot." % autoload_name, "Choose another name.")
+	return null
 
 
 func _remove_autoload(params: Dictionary) -> Variant:
@@ -178,15 +221,9 @@ func _remove_autoload(params: Dictionary) -> Variant:
 
 func _list_plugins(_params: Dictionary) -> Variant:
 	var plugins := []
-	var addons_directory := DirAccess.open("res://addons")
-	if addons_directory == null:
-		return {"plugins": plugins}
-	for folder_name in addons_directory.get_directories():
-		var plugin_config_path := "res://addons/%s/plugin.cfg" % folder_name
-		if not FileAccess.file_exists(plugin_config_path):
-			continue
+	for folder_name in _find_plugin_folders(""):
 		var plugin_config := ConfigFile.new()
-		plugin_config.load(plugin_config_path)
+		plugin_config.load("res://addons/%s/plugin.cfg" % folder_name)
 		plugins.append({
 			"folder": folder_name,
 			"name": plugin_config.get_value("plugin", "name", folder_name),
@@ -194,6 +231,18 @@ func _list_plugins(_params: Dictionary) -> Variant:
 			"enabled": EditorInterface.is_plugin_enabled(folder_name),
 		})
 	return {"plugins": plugins}
+
+
+## Folders in res://addons with a plugin, also inside other folders: "tools/dialogue".
+func _find_plugin_folders(parent_folder: String) -> Array[String]:
+	var plugin_folders: Array[String] = []
+	for subfolder_name in DirAccess.get_directories_at("res://addons".path_join(parent_folder)):
+		var folder_name := parent_folder.path_join(subfolder_name)
+		if FileAccess.file_exists("res://addons/%s/plugin.cfg" % folder_name):
+			plugin_folders.append(folder_name)
+		else:
+			plugin_folders.append_array(_find_plugin_folders(folder_name))
+	return plugin_folders
 
 
 func _set_plugin_enabled(params: Dictionary) -> Variant:

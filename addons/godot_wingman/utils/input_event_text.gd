@@ -77,6 +77,7 @@ static func _parse_key(detail: String) -> Variant:
 	# "Ctrl++" means the plus key.
 	if detail.ends_with("++") or detail == "+":
 		key_name = "Plus"
+		parts.append(key_name)
 	var keycode := OS.find_keycode_from_string(key_name)
 	if keycode == KEY_NONE:
 		return "Unknown key '%s'. Use names like A, Space, Enter, Escape, Up, Left, F1, Shift." % key_name

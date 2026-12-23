@@ -15,6 +15,10 @@ const DEFAULT_LIST_LIMIT := 500
 const DEFAULT_SEARCH_LIMIT := 100
 ## Files whose text may contain "res://" references.
 const TEXT_FILE_EXTENSIONS := ["gd", "cs", "tscn", "tres", "gdshader", "gdshaderinc", "cfg", "godot", "json", "md", "txt", "import", "gdextension", "csv", "xml", "yaml", "yml", "ini"]
+const BINARY_RESOURCE_EXTENSIONS := ["scn", "res"]
+## Files that can name another file by a path relative to their own folder.
+const SCRIPT_EXTENSIONS := ["gd", "gdshader", "gdshaderinc"]
+static var UID_REFERENCE := RegEx.create_from_string("uid://[a-z0-9]+")
 const COMPANION_SUFFIXES := [".uid", ".import"]
 
 const MAXIMUM_SCAN_WAIT_SECONDS := 20.0
@@ -22,6 +26,8 @@ const SCAN_POLL_SECONDS := 0.1
 const MAXIMUM_SCANS := 3
 ## For files Godot can import, which do get a type: now and then it needs a few more scans.
 const MAXIMUM_SCANS_FOR_RESOURCES := 15
+
+static var RELATIVE_REFERENCE := RegEx.create_from_string("(?:load\\(|extends|#include)\\s*[\"']((?!\\w+://|/)[^\"'\\n]+)[\"']")
 
 var _context: RefCounted
 
@@ -105,6 +111,9 @@ func _write_file(params: Dictionary) -> Variant:
 	file.store_string(String(params.get("content", "")))
 	file.close()
 	await _make_files_known(PackedStringArray([file_path]))
+	# Godot keeps loaded resources and open scenes in memory, and would write those back.
+	if EditorInterface.get_open_scenes().has(file_path) or ResourceLoader.has_cached(file_path):
+		await _context.session.refresh_editor_after_file_changes([file_path])
 	return {"written": file_path}
 
 
@@ -136,17 +145,21 @@ func _search_project(params: Dictionary) -> Variant:
 
 
 func _list_text_files(folder_path: String, file_filter: String) -> Array[String]:
+	return _list_files_with_extensions(folder_path, TEXT_FILE_EXTENSIONS, file_filter)
+
+
+func _list_files_with_extensions(folder_path: String, extensions: Array, file_filter := "*") -> Array[String]:
 	var files: Array[String] = []
 	var folder := DirAccess.open(folder_path)
 	if folder == null:
 		return files
 	for file_name in folder.get_files():
-		if TEXT_FILE_EXTENSIONS.has(file_name.get_extension().to_lower()) and file_name.matchn(file_filter) and file_name.get_extension() != "import":
+		if extensions.has(file_name.get_extension().to_lower()) and file_name.matchn(file_filter) and file_name.get_extension() != "import":
 			files.append(folder_path.path_join(file_name))
 	for subfolder_name in folder.get_directories():
 		if subfolder_name.begins_with("."):
 			continue
-		files.append_array(_list_text_files(folder_path.path_join(subfolder_name), file_filter))
+		files.append_array(_list_files_with_extensions(folder_path.path_join(subfolder_name), extensions, file_filter))
 	return files
 
 #endregion
@@ -155,7 +168,7 @@ func _list_text_files(folder_path: String, file_filter: String) -> Array[String]
 #region Moving and deleting
 
 func _move_file(params: Dictionary) -> Variant:
-	var old_path := String(params.get("from", ""))
+	var old_path := ProjectPath.to_real_case(String(params.get("from", "")))
 	var new_path := String(params.get("to", ""))
 	if not FileAccess.file_exists(old_path) and not DirAccess.dir_exists_absolute(old_path):
 		return WingmanError.new("FILE_NOT_FOUND", "Nothing at '%s'." % old_path)
@@ -207,7 +220,7 @@ func _find_unsaved_scene_using(path: String, is_folder: bool) -> String:
 	for scene_path: String in unsaved_texts:
 		if scene_path == path or scene_path.begins_with(path + "/"):
 			return scene_path
-		if reference.search(unsaved_texts[scene_path].get_string_from_utf8()) != null:
+		if not _find_references(unsaved_texts[scene_path].get_string_from_utf8(), path, reference).is_empty():
 			return scene_path
 	return ""
 
@@ -237,21 +250,59 @@ func _replace_references(old_path: String, new_path: String, is_folder: bool) ->
 	var reference := _reference_pattern(old_path, is_folder)
 	for file_path in _list_text_files("res://", "*"):
 		var content := FileAccess.get_file_as_string(file_path)
-		var references := reference.search_all(content)
-		if references.is_empty():
-			continue
+		var references := _find_references(content, old_path, reference)
 		var new_content := ""
 		var copied_up_to := 0
 		for found in references:
 			new_content += content.substr(copied_up_to, found.get_start() - copied_up_to) + new_path
 			copied_up_to = found.get_end()
+		new_content = _update_relative_references(new_content + content.substr(copied_up_to), file_path, old_path, new_path)
+		if new_content == content:
+			continue
 		var file := FileAccess.open(file_path, FileAccess.WRITE)
 		if file == null:
 			continue
-		file.store_string(new_content + content.substr(copied_up_to))
+		file.store_string(new_content)
 		file.close()
 		updated_files.append(file_path)
 	return updated_files
+
+
+## The places in a text that really mean `path`. "res://a.txt" is also the start of
+## "res://a.txt copy.txt", another file with a space in its name.
+func _find_references(content: String, path: String, reference: RegEx) -> Array[RegExMatch]:
+	var references: Array[RegExMatch] = []
+	for found in reference.search_all(content):
+		if content.substr(found.get_end(), 1) == " ":
+			var rest := content.substr(found.get_end(), 200)
+			for closing_character in ["\"", "'", "\n", "\r", "`", "]", "<"]:
+				rest = rest.get_slice(closing_character, 0)
+			if FileAccess.file_exists(path + rest):
+				continue
+		references.append(found)
+	return references
+
+
+## Relative paths in scripts that would point at nothing after a move become full paths:
+## in files that name the moved one, and in the moved files themselves.
+func _update_relative_references(content: String, file_path: String, old_path: String, new_path: String) -> String:
+	if not SCRIPT_EXTENSIONS.has(file_path.get_extension()):
+		return content
+	var path_before := file_path
+	if file_path == new_path or file_path.begins_with(new_path + "/"):
+		path_before = old_path + file_path.trim_prefix(new_path)
+	var new_content := ""
+	var copied_up_to := 0
+	for found in RELATIVE_REFERENCE.search_all(content):
+		var target_path := path_before.get_base_dir().path_join(found.get_string(1)).simplify_path()
+		if target_path == old_path or target_path.begins_with(old_path + "/"):
+			target_path = new_path + target_path.trim_prefix(old_path)
+		var still_right := file_path.get_base_dir().path_join(found.get_string(1)).simplify_path() == target_path
+		if still_right or not FileAccess.file_exists(target_path):
+			continue
+		new_content += content.substr(copied_up_to, found.get_start(1) - copied_up_to) + target_path
+		copied_up_to = found.get_end(1)
+	return new_content + content.substr(copied_up_to)
 
 
 ## Matches references to a file or folder, but not to another one whose name only starts
@@ -268,7 +319,7 @@ func _reference_pattern(path: String, is_folder: bool) -> RegEx:
 
 
 func _delete_file(params: Dictionary) -> Variant:
-	var file_path := String(params.get("path", ""))
+	var file_path := ProjectPath.to_real_case(String(params.get("path", "")))
 	if not FileAccess.file_exists(file_path) and not DirAccess.dir_exists_absolute(file_path):
 		return WingmanError.new("FILE_NOT_FOUND", "Nothing at '%s'." % file_path)
 	if ProjectPath.holds_protected(file_path, _context.addon_directory):
@@ -290,11 +341,58 @@ func _delete_file(params: Dictionary) -> Variant:
 
 func _find_files_referencing(file_path: String) -> Array[String]:
 	var users: Array[String] = []
+	var uids := _find_uids(file_path)
 	var reference := _reference_pattern(file_path, DirAccess.dir_exists_absolute(file_path))
 	for candidate_path in _list_text_files("res://", "*"):
-		if candidate_path != file_path and reference.search(FileAccess.get_file_as_string(candidate_path)) != null:
+		if candidate_path == file_path or candidate_path.begins_with(_context.addon_directory + "/"):
+			continue
+		var content := FileAccess.get_file_as_string(candidate_path)
+		if _mentions_uid(content, uids) or not _find_references(content, file_path, reference).is_empty() or _has_relative_reference(content, candidate_path, file_path):
 			users.append(candidate_path)
+	# Binary scenes and resources have no text to search.
+	for candidate_path in _list_files_with_extensions("res://", BINARY_RESOURCE_EXTENSIONS):
+		for dependency in ResourceLoader.get_dependencies(candidate_path):
+			var used_path := dependency.get_slice("::", dependency.get_slice_count("::") - 1)
+			if candidate_path != file_path and (used_path == file_path or used_path.begins_with(file_path + "/")):
+				users.append(candidate_path)
+				break
 	return users
+
+
+## The "uid://..." names of a file, or of every file in a folder. Godot stores autoloads and the
+## main scene that way.
+func _find_uids(path: String) -> PackedStringArray:
+	var uids := PackedStringArray()
+	if DirAccess.dir_exists_absolute(path):
+		for file_name in DirAccess.get_files_at(path):
+			uids.append_array(_find_uids(path.path_join(file_name)))
+		for folder_name in DirAccess.get_directories_at(path):
+			uids.append_array(_find_uids(path.path_join(folder_name)))
+		return uids
+	var uid := ResourceLoader.get_resource_uid(path) if ResourceLoader.exists(path) else ResourceUID.INVALID_ID
+	if uid != ResourceUID.INVALID_ID:
+		uids.append(ResourceUID.id_to_text(uid))
+	return uids
+
+
+func _mentions_uid(content: String, uids: PackedStringArray) -> bool:
+	if uids.is_empty() or not content.contains("uid://"):
+		return false
+	for found in UID_REFERENCE.search_all(content):
+		if uids.has(found.get_string()):
+			return true
+	return false
+
+
+## Scripts and shaders can also name a file next to them: preload("player.gd"), extends "../unit.gd".
+func _has_relative_reference(content: String, candidate_path: String, file_path: String) -> bool:
+	if not SCRIPT_EXTENSIONS.has(candidate_path.get_extension()):
+		return false
+	for found in RELATIVE_REFERENCE.search_all(content):
+		var target_path := candidate_path.get_base_dir().path_join(found.get_string(1)).simplify_path()
+		if target_path == file_path or target_path.begins_with(file_path + "/"):
+			return true
+	return false
 
 
 func _create_folder(params: Dictionary) -> Variant:
@@ -311,7 +409,7 @@ func _create_folder(params: Dictionary) -> Variant:
 
 
 func _get_dependencies(params: Dictionary) -> Variant:
-	var file_path := String(params.get("path", ""))
+	var file_path := ProjectPath.to_real_case(String(params.get("path", "")))
 	if not ResourceLoader.exists(file_path):
 		return WingmanError.new("FILE_NOT_FOUND", "No resource at '%s'." % file_path)
 	var dependencies: Array[String] = []

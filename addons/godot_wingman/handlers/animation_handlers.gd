@@ -126,6 +126,9 @@ func _create_animation(params: Dictionary) -> Variant:
 	var player: Variant = _find_animation_player(String(params.get("node_path", "")))
 	if player is WingmanError:
 		return player
+	var saving_problem: Variant = _context.find_saving_problem(player)
+	if saving_problem != null:
+		return saving_problem
 	var full_name := String(params.get("animation", ""))
 	var library_name := _library_name_of(full_name)
 	var animation_name := _short_name_of(full_name)
@@ -175,6 +178,9 @@ func _edit_animation(params: Dictionary) -> Variant:
 	var player: Variant = _find_animation_player(String(params.get("node_path", "")))
 	if player is WingmanError:
 		return player
+	var saving_problem: Variant = _context.find_saving_problem(player)
+	if saving_problem != null:
+		return saving_problem
 	var full_name := String(params.get("animation", ""))
 	if not player.has_animation(full_name):
 		return _animation_not_found(player, full_name)
@@ -205,6 +211,9 @@ func _delete_animation(params: Dictionary) -> Variant:
 	var player: Variant = _find_animation_player(String(params.get("node_path", "")))
 	if player is WingmanError:
 		return player
+	var saving_problem: Variant = _context.find_saving_problem(player)
+	if saving_problem != null:
+		return saving_problem
 	var full_name := String(params.get("animation", ""))
 	if not player.has_animation(full_name):
 		return _animation_not_found(player, full_name)
@@ -268,7 +277,7 @@ func _preview_animation(params: Dictionary) -> Variant:
 ## Builds (or replaces) the state machine of an AnimationTree: states that play
 ## animations, and transitions between them (with conditions or expressions).
 func _setup_animation_state_machine(params: Dictionary) -> Variant:
-	var tree: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	var tree: Variant = _context.find_node_to_change(String(params.get("node_path", "")))
 	if tree is WingmanError:
 		return tree
 	if not tree is AnimationTree:
@@ -477,6 +486,11 @@ func _apply_track_description(animation: Animation, track_description: Dictionar
 	if target == null:
 		warnings.append("Track '%s': no node at '%s' from the AnimationPlayer's root node, so values are not type-checked." % [track_path, node_path_part])
 
+	elif track_type in [Animation.TYPE_VALUE, Animation.TYPE_BEZIER]:
+		var property_problem := _find_property_problem(target, property_part)
+		if property_problem != "":
+			return WingmanError.new("INVALID_TRACK_PATH", "Track '%s': %s" % [track_path, property_problem])
+
 	var track_index := animation.find_track(NodePath(track_path), track_type)
 	if track_index == -1:
 		track_index = animation.add_track(track_type)
@@ -507,13 +521,17 @@ func _apply_track_description(animation: Animation, track_description: Dictionar
 			animation.track_remove_key(track_index, existing_key)
 		match track_type:
 			Animation.TYPE_POSITION_3D:
-				animation.position_track_insert_key(track_index, key_time, value)
+				var key_index := animation.position_track_insert_key(track_index, key_time, value)
+				animation.track_set_key_transition(track_index, key_index, float(key.get("transition", 1.0)))
 			Animation.TYPE_ROTATION_3D:
-				animation.rotation_track_insert_key(track_index, key_time, value)
+				var key_index := animation.rotation_track_insert_key(track_index, key_time, value)
+				animation.track_set_key_transition(track_index, key_index, float(key.get("transition", 1.0)))
 			Animation.TYPE_SCALE_3D:
-				animation.scale_track_insert_key(track_index, key_time, value)
+				var key_index := animation.scale_track_insert_key(track_index, key_time, value)
+				animation.track_set_key_transition(track_index, key_index, float(key.get("transition", 1.0)))
 			Animation.TYPE_BLEND_SHAPE:
-				animation.blend_shape_track_insert_key(track_index, key_time, value)
+				var key_index := animation.blend_shape_track_insert_key(track_index, key_time, value)
+				animation.track_set_key_transition(track_index, key_index, float(key.get("transition", 1.0)))
 			Animation.TYPE_BEZIER:
 				animation.bezier_track_insert_key(track_index, key_time, value, Vector2(-0.25, 0), Vector2(0.25, 0))
 			Animation.TYPE_AUDIO:
@@ -521,6 +539,15 @@ func _apply_track_description(animation: Animation, track_description: Dictionar
 			_:
 				animation.track_insert_key(track_index, key_time, value, float(key.get("transition", 1.0)))
 	return null
+
+
+## Why a property cannot be animated, or "" when it can.
+func _find_property_problem(target: Node, property_path: String) -> String:
+	if property_path.contains(":"):
+		return String(PropertyEditing.find_sub_property(target, property_path).get("error", ""))
+	if PropertyEditing.find_property_information(target, property_path).is_empty() and not property_path in target:
+		return "%s has no property '%s'.%s" % [target.get_class(), property_path, PropertyEditing.suggest_property_names(target, property_path)]
+	return ""
 
 
 ## Converts a key value from JSON into what the track type stores.
@@ -538,7 +565,7 @@ func _convert_key_value(track_type: int, raw_value: Variant, target: Node, prope
 			return ValueCodec.from_json_value(raw_value, TYPE_FLOAT)
 		Animation.TYPE_METHOD:
 			if raw_value is Dictionary and raw_value.has("method"):
-				return {"ok": true, "value": {"method": StringName(String(raw_value["method"])), "args": raw_value.get("args", [])}}
+				return {"ok": true, "value": {"method": StringName(String(raw_value["method"])), "args": ValueCodec.parse_plain_value(raw_value.get("args", []))}}
 			return {"ok": false, "error": "Method keys look like {\"method\": \"queue_free\", \"args\": []}."}
 		Animation.TYPE_AUDIO:
 			var stream_path: Variant = raw_value.get("stream") if raw_value is Dictionary else raw_value
@@ -551,6 +578,8 @@ func _convert_key_value(track_type: int, raw_value: Variant, target: Node, prope
 			return {"ok": true, "value": StringName(str(raw_value))}
 	if target != null:
 		return PropertyEditing.convert_for_property(target, property_path, raw_value, scene_root)
+	if raw_value is float:
+		return {"ok": true, "value": raw_value}  # Whole numbers would make the steps between keys whole too.
 	return ValueCodec.from_json_value(raw_value, TYPE_NIL)
 
 
@@ -629,7 +658,7 @@ func _library_name_of(full_name: String) -> String:
 
 
 func _short_name_of(full_name: String) -> String:
-	return full_name.get_slice("/", 1) if full_name.contains("/") else full_name
+	return full_name.substr(full_name.find("/") + 1)
 
 
 func _collect_nodes_of_class(node: Node, class_name_text: String, found_nodes: Array[Node]) -> void:

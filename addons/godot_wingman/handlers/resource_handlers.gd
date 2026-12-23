@@ -41,22 +41,36 @@ func _create_resource(params: Dictionary) -> Variant:
 			return WingmanError.new("INVALID_PROPERTY", String(conversion["error"]))
 		resource.set_indexed(NodePath(String(property_path)), conversion["value"])
 
+	# The place it goes to is checked before anything is written.
+	if params.get("assign_to") is Dictionary:
+		var receiver: Variant = _context.find_node_to_change(String(params["assign_to"].get("node_path", ".")))
+		if receiver is WingmanError:
+			return receiver
+		var assignment_check := PropertyEditing.convert_for_property(receiver, String(params["assign_to"].get("property", "")), resource, scene_root)
+		if not assignment_check["ok"]:
+			return WingmanError.new("INVALID_PROPERTY", String(assignment_check["error"]))
+
 	var result := {"type": resource_type}
 	var save_path := String(params.get("path", ""))
 	if save_path != "":
 		if not save_path.begins_with("res://"):
 			return WingmanError.new("INVALID_PATH", "The path must start with res://, for example \"res://materials/grass.tres\".")
+		var overwrite_problem: Variant = _context.find_overwrite_problem(save_path, params)
+		if overwrite_problem != null:
+			return overwrite_problem
+		var replaced_resource: Resource = load(save_path) if ResourceLoader.exists(save_path) else null
 		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(save_path.get_base_dir()))
 		var save_error := ResourceSaver.save(resource, save_path)
 		if save_error != OK:
 			return WingmanError.new("SAVE_FAILED", "Could not save '%s': %s." % [save_path, error_string(save_error)])
 		resource.take_over_path(save_path)
+		_context.replace_in_open_scenes(replaced_resource, resource)
 		EditorInterface.get_resource_filesystem().update_file(save_path)
 		result["saved"] = save_path
 
 	if params.get("assign_to") is Dictionary:
 		var assignment: Dictionary = params["assign_to"]
-		var node: Variant = _context.find_node_in_edited_scene(String(assignment.get("node_path", ".")))
+		var node: Variant = _context.find_node_to_change(String(assignment.get("node_path", ".")))
 		if node is WingmanError:
 			return node
 		var property_name := String(assignment.get("property", ""))
@@ -87,14 +101,23 @@ func _set_resource_properties(params: Dictionary) -> Variant:
 	var resource: Variant = _find_resource(params)
 	if resource is WingmanError:
 		return resource
+	if not params.has("path") and (resource.resource_path == "" or resource.resource_path.contains("::")):
+		var owning_node: Variant = _context.find_node_to_change(String(params.get("node_path", ".")))
+		if owning_node is WingmanError:
+			return owning_node
+	var is_file: bool = resource.resource_path != "" and not resource.resource_path.contains("::")
+	if is_file and not ResourceSaver.get_recognized_extensions(resource).has(resource.resource_path.get_extension()):
+		return WingmanError.new("NOT_SAVABLE", "%s is an imported file; Godot cannot save properties into it." % resource.resource_path, "Change how it is imported with set_import_options, or make a resource of your own with create_resource.")
 	var outcome := PropertyEditing.set_properties_with_undo(
-		resource, params.get("properties", {}), _context.get_undo_redo(), _context.get_edited_scene_root(), "Change %s" % resource.get_class()
+		resource, params.get("properties", {}), _context.get_undo_redo(), _context.get_edited_scene_root(), "Change %s" % resource.get_class(), is_file
 	)
 	if outcome.has("errors"):
 		return WingmanError.new("INVALID_PROPERTY", "Nothing was changed. " + " ".join(outcome["errors"]))
 	# Resource files are saved right away; embedded resources are saved with their scene.
-	if resource.resource_path != "" and not resource.resource_path.contains("::"):
-		ResourceSaver.save(resource)
+	if is_file:
+		var save_error := ResourceSaver.save(resource)
+		if save_error != OK:
+			return WingmanError.new("SAVE_FAILED", "The properties changed in the editor, but %s could not be saved: %s." % [resource.resource_path, error_string(save_error)])
 	return {"resource": resource.resource_path, "changed": outcome["changed"]}
 
 

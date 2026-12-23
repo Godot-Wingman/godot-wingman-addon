@@ -16,6 +16,7 @@ extends RefCounted
 
 const MAX_NESTING_DEPTH := 8
 const MAX_COLLECTION_ITEMS := 500
+const LARGEST_EXACT_WHOLE_NUMBER := 9007199254740992.0
 
 ## Godot literal constructors we accept in strings. Object() is deliberately missing:
 ## turning text into arbitrary objects could run code.
@@ -150,10 +151,10 @@ static func from_json_value(input: Variant, target_type: int, target_class: Stri
 			return _parse_object(input, target_class, scene_root)
 		TYPE_ARRAY:
 			if input is Array:
-				return _success(input)
+				return _success(parse_plain_value(input))
 		TYPE_DICTIONARY:
 			if input is Dictionary:
-				return _success(input)
+				return _success(parse_plain_value(input))
 		_:
 			if input is Array and _is_packed_array_type(target_type):
 				return _parse_packed_array(input, target_type)
@@ -173,12 +174,26 @@ static func _convert_variant(value: Variant, target_type: int, target_class: Str
 
 
 static func _parse_untyped_value(input: Variant) -> Variant:
-	if input is String and _looks_like_godot_literal(input):
-		var literal_value: Variant = str_to_var(input)
-		if literal_value != null:
-			return literal_value
 	if input is String and (input.begins_with("res://") or input.begins_with("uid://")) and ResourceLoader.exists(input):
 		return load(input)
+	return parse_plain_value(input)
+
+
+## A value where nothing says what type it should be. JSON has only one kind of number, so 3
+## arrives as 3.0; a person who writes 3 means the whole number. Paths stay text.
+static func parse_plain_value(input: Variant) -> Variant:
+	if input is String and _looks_like_godot_literal(input):
+		var literal_value: Variant = str_to_var(input)
+		return literal_value if literal_value != null else input
+	if input is float and is_finite(input) and input == floorf(input) and absf(input) < LARGEST_EXACT_WHOLE_NUMBER:
+		return int(input)
+	if input is Array and not input.is_typed():
+		return input.map(parse_plain_value)
+	if input is Dictionary and not input.is_typed():
+		var values := {}
+		for key in input:
+			values[key] = parse_plain_value(input[key])
+		return values
 	return input
 
 
@@ -313,7 +328,7 @@ static func _parse_object(input: Variant, target_class: String, scene_root: Node
 	if input == null:
 		return _success(null)
 	if input is Object:
-		return _success(input)
+		return _check_object_class(input, target_class, "A %s" % input.get_class())
 	if input is Dictionary and input.has("type"):
 		return build_resource(input, target_class, scene_root)
 	if input is Dictionary and input.has("node"):
@@ -326,10 +341,9 @@ static func _parse_object(input: Variant, target_class: String, scene_root: Node
 		if not ResourceLoader.exists(text):
 			return _failure("No resource exists at '%s'." % text)
 		var resource := load(text)
-		var needed_classes := _checkable_classes(target_class)
-		if not needed_classes.is_empty() and not _is_one_of(resource.get_class(), needed_classes):
-			return _failure("'%s' is a %s, but this property needs a %s." % [text, resource.get_class(), " or ".join(needed_classes)])
-		return _success(resource)
+		if resource == null:
+			return _failure("'%s' could not be loaded." % text)
+		return _check_object_class(resource, target_class, "'%s' is a %s and" % [text, resource.get_class()])
 
 	var accepted_classes := _checkable_classes(target_class)
 	if Array(accepted_classes).any(func(accepted: String) -> bool: return ClassDB.is_parent_class(accepted, "Resource")):
@@ -341,8 +355,26 @@ static func _parse_object(input: Variant, target_class: String, scene_root: Node
 	if scene_root != null:
 		var node := scene_root if text == "." else scene_root.get_node_or_null(NodePath(text))
 		if node != null:
-			return _success(node)
+			return _check_object_class(node, target_class, "%s is a %s and" % [text, node.get_class()])
 	return _failure("Could not find a node or resource named '%s'." % text)
+
+
+## Godot drops an object of the wrong class without a word.
+static func _check_object_class(object: Object, target_class: String, description: String) -> Dictionary:
+	var needed_classes := _checkable_classes(target_class)
+	if not needed_classes.is_empty():
+		if _is_one_of(object.get_class(), needed_classes):
+			return _success(object)
+		return _failure("%s does not fit: this property needs a %s." % [description, " or ".join(needed_classes)])
+	var is_script_class := ProjectSettings.get_global_class_list().any(func(global_class: Dictionary) -> bool: return String(global_class["class"]) == target_class)
+	if not is_script_class:
+		return _success(object)
+	var script: Script = object.get_script()
+	while script != null:
+		if String(script.get_global_name()) == target_class:
+			return _success(object)
+		script = script.get_base_script()
+	return _failure("%s does not fit: this property needs a %s." % [description, target_class])
 
 
 ## "Mesh" for a list like "QuadMesh,BoxMesh,Mesh" (Godot 4.8 names every class a property takes):

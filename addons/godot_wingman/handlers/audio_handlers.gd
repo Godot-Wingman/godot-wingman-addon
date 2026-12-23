@@ -86,6 +86,7 @@ func _run_bus_operation(operation: Dictionary) -> Variant:
 		AudioServer.set_bus_name(new_index, bus_name)
 		var settings_outcome: Variant = _apply_bus_settings(new_index, operation)
 		if settings_outcome is WingmanError:
+			AudioServer.remove_bus(new_index)
 			return settings_outcome
 		return "added bus %s" % bus_name
 
@@ -126,6 +127,11 @@ func _run_bus_operation(operation: Dictionary) -> Variant:
 
 
 func _apply_bus_settings(bus_index: int, operation: Dictionary) -> Variant:
+	if operation.has("send"):
+		var send_problem: Variant = _send_bus_to(bus_index, String(operation["send"]))
+		if send_problem is WingmanError:
+			return send_problem
+		bus_index = send_problem
 	if operation.has("rename"):
 		AudioServer.set_bus_name(bus_index, String(operation["rename"]))
 	if operation.has("volume_db"):
@@ -136,12 +142,28 @@ func _apply_bus_settings(bus_index: int, operation: Dictionary) -> Variant:
 		AudioServer.set_bus_solo(bus_index, bool(operation["solo"]))
 	if operation.has("bypass_effects"):
 		AudioServer.set_bus_bypass_effects(bus_index, bool(operation["bypass_effects"]))
-	if operation.has("send"):
-		var send_bus := String(operation["send"])
-		if AudioServer.get_bus_index(send_bus) == -1:
-			return WingmanError.new("BUS_NOT_FOUND", "There is no bus '%s' to send to." % send_bus)
-		AudioServer.set_bus_send(bus_index, send_bus)
 	return null
+
+
+## A bus can only send to a bus on its left; Godot plays it through Master otherwise, without a
+## word. So the receiving bus is moved to the left when needed. Returns the index of the bus.
+func _send_bus_to(bus_index: int, receiver_name: String) -> Variant:
+	var bus_name := AudioServer.get_bus_name(bus_index)
+	var receiver_index := AudioServer.get_bus_index(receiver_name)
+	if receiver_index == -1:
+		return WingmanError.new("BUS_NOT_FOUND", "There is no bus '%s' to send to." % receiver_name)
+	if bus_index == 0:
+		return WingmanError.new("MASTER_BUS", "The Master bus plays to the speakers; it cannot send to another bus.")
+	if receiver_index == bus_index:
+		return WingmanError.new("INVALID_SEND", "A bus cannot send to itself.")
+	if receiver_index > bus_index:
+		var next_receiver_index := AudioServer.get_bus_index(AudioServer.get_bus_send(receiver_index))
+		if next_receiver_index >= bus_index:
+			return WingmanError.new("INVALID_SEND", "%s sends to %s itself, which is not on the left of %s, so %s cannot send to it." % [receiver_name, AudioServer.get_bus_send(receiver_index), bus_name, bus_name], "Send %s to Master first." % receiver_name)
+		AudioServer.move_bus(receiver_index, bus_index)
+		bus_index = AudioServer.get_bus_index(bus_name)
+	AudioServer.set_bus_send(bus_index, receiver_name)
+	return bus_index
 
 
 func _partial_failure(done: Array[String], error: WingmanError) -> WingmanError:

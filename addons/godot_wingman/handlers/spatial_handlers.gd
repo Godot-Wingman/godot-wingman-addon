@@ -59,7 +59,7 @@ func register_methods(dispatcher: RefCounted) -> void:
 ## physics body with a matching collision shape. Size is in meters: [width, height, depth].
 func _add_mesh(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
-	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	var parent: Variant = _context.find_node_to_change(String(params.get("parent_path", ".")))
 	if parent is WingmanError:
 		return parent
 	var shape_name := String(params.get("shape", "box"))
@@ -110,7 +110,7 @@ func _add_mesh(params: Dictionary) -> Variant:
 		mesh_instance.name = "Mesh"
 		var collision := CollisionShape3D.new()
 		collision.name = "Collision"
-		collision.shape = _make_collision_shape(mesh, shape_name, size, body_name == "static" or body_name == "area")
+		collision.shape = _make_collision_shape(mesh, shape_name, body_name == "static" or body_name == "area")
 		body.add_child(mesh_instance)
 		body.add_child(collision)
 		top_node = body
@@ -219,15 +219,22 @@ func _setup_environment(params: Dictionary) -> Variant:
 
 ## Collision shapes made from the meshes under a node (works for imported .glb models).
 func _generate_collision(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	var node: Variant = _context.find_node_to_change(String(params.get("node_path", "")))
 	if node is WingmanError:
 		return node
 	if not node is Node3D:
 		return WingmanError.new("NOT_A_3D_NODE", "%s is a %s, not a 3D node." % [node.name, node.get_class()])
 	var shape_kind := String(params.get("shape", "trimesh"))
 	var body_name := String(params.get("body", "static"))
-	if shape_kind == "trimesh" and body_name in ["rigid", "character"]:
+	var is_moving_body: bool = body_name in ["rigid", "character"] or (body_name == "none" and (node is RigidBody3D or node is CharacterBody3D))
+	if shape_kind == "trimesh" and is_moving_body:
 		return WingmanError.new("CONCAVE_ON_MOVING_BODY", "Moving bodies cannot use trimesh (concave) shapes.", "Use shape: \"convex\" for rigid and character bodies.")
+	if body_name in ["rigid", "character"]:
+		return WingmanError.new(
+			"MOVING_BODY_MUST_BE_PARENT",
+			"A moving body carries the nodes inside it, so %s must be inside the %s, not around it: the body would move away and leave the model behind." % [node.name, BODY_TYPES[body_name]],
+			"Add a %s with add_node, move %s into it with move_node, then call generate_collision on the body with body: \"none\" and shape: \"convex\"." % [BODY_TYPES[body_name], node.name]
+		)
 	var mesh_instances: Array[Node] = []
 	_collect_mesh_instances(node, mesh_instances)
 	if mesh_instances.is_empty():
@@ -329,7 +336,7 @@ func _get_bounds(params: Dictionary) -> Variant:
 ## Turns a 3D node (camera, light, character...) so its front (-Z) faces a target point
 ## or node. Optionally moves it first.
 func _look_at(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	var node: Variant = _context.find_node_to_change(String(params.get("node_path", "")))
 	if node is WingmanError:
 		return node
 	if not node is Node3D:
@@ -361,7 +368,8 @@ func _look_at(params: Dictionary) -> Variant:
 	var direction := (target_point - new_position).normalized()
 	var up := Vector3.UP if absf(direction.dot(Vector3.UP)) < 0.999 else Vector3.FORWARD
 	var new_transform := Transform3D(node_3d.global_basis.orthonormalized(), new_position).looking_at(target_point, up)
-	new_transform.basis = new_transform.basis.scaled(node_3d.global_basis.get_scale())
+	# The scale is along the node's own axes: basis.scaled() would stretch it along the world's.
+	new_transform.basis = new_transform.basis * Basis.from_scale(node_3d.global_basis.get_scale())
 
 	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
 	undo_redo.create_action("Look at", UndoRedo.MERGE_DISABLE, node_3d)
@@ -380,7 +388,7 @@ func _look_at(params: Dictionary) -> Variant:
 ## GPUParticles3D or GPUParticles2D with a ParticleProcessMaterial. One undo step.
 func _add_particles(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
-	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	var parent: Variant = _context.find_node_to_change(String(params.get("parent_path", ".")))
 	if parent is WingmanError:
 		return parent
 	var effect_name := String(params.get("effect", "fire"))
@@ -495,15 +503,18 @@ func _make_particle_texture() -> Texture2D:
 ## Bakes the navigation mesh (3D) or polygon (2D) of a NavigationRegion from the geometry
 ## under it, so AI characters can find their way. Creates the resource when it is missing.
 func _bake_navigation(params: Dictionary) -> Variant:
-	var region: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	var region: Variant = _context.find_node_to_change(String(params.get("node_path", "")))
 	if region is WingmanError:
 		return region
 	if region is NavigationRegion3D:
 		var region_3d: NavigationRegion3D = region
 		var navigation_mesh: NavigationMesh = region_3d.navigation_mesh
 		var created_resource := navigation_mesh == null
+		var previous_mesh := navigation_mesh
 		if created_resource:
 			navigation_mesh = NavigationMesh.new()
+		elif not _is_resource_file(navigation_mesh):
+			navigation_mesh = navigation_mesh.duplicate()
 		if params.has("agent_radius"):
 			navigation_mesh.agent_radius = float(params["agent_radius"])
 		if params.has("agent_height"):
@@ -513,6 +524,9 @@ func _bake_navigation(params: Dictionary) -> Variant:
 			navigation_mesh.cell_height = float(params["cell_size"]) / 2.0
 		region_3d.navigation_mesh = navigation_mesh
 		region_3d.bake_navigation_mesh(false)
+		var mesh_save_error := _finish_baking(region_3d, "navigation_mesh", previous_mesh, navigation_mesh)
+		if mesh_save_error != OK:
+			return WingmanError.new("SAVE_FAILED", "The navigation was baked, but %s could not be saved: %s." % [navigation_mesh.resource_path, error_string(mesh_save_error)])
 		var polygon_count := navigation_mesh.get_polygon_count()
 		var result_3d := {"baked": _context.describe_node_path(region_3d), "kind": "3d", "polygons": polygon_count, "vertices": navigation_mesh.get_vertices().size(), "created_resource": created_resource}
 		if polygon_count == 0:
@@ -522,21 +536,28 @@ func _bake_navigation(params: Dictionary) -> Variant:
 		var region_2d: NavigationRegion2D = region
 		var navigation_polygon: NavigationPolygon = region_2d.navigation_polygon
 		var created_polygon := navigation_polygon == null
+		var previous_polygon := navigation_polygon
 		if created_polygon:
 			navigation_polygon = NavigationPolygon.new()
-			# An outline to bake inside: given as "outline" [[x, y], ...] in the region's pixels.
-			if params.get("outline") is Array:
-				var outline := PackedVector2Array()
-				for point: Variant in params["outline"]:
-					var conversion := ValueCodec.from_json_value(point, TYPE_VECTOR2)
-					if not conversion["ok"]:
-						return WingmanError.new("INVALID_OUTLINE", String(conversion["error"]))
-					outline.append(conversion["value"])
-				navigation_polygon.add_outline(outline)
+		elif not _is_resource_file(navigation_polygon):
+			navigation_polygon = navigation_polygon.duplicate()
+		# An outline to bake inside: given as "outline" [[x, y], ...] in the region's pixels.
+		if params.get("outline") is Array:
+			var outline := PackedVector2Array()
+			for point: Variant in params["outline"]:
+				var conversion := ValueCodec.from_json_value(point, TYPE_VECTOR2)
+				if not conversion["ok"]:
+					return WingmanError.new("INVALID_OUTLINE", String(conversion["error"]))
+				outline.append(conversion["value"])
+			navigation_polygon.clear_outlines()
+			navigation_polygon.add_outline(outline)
 		if params.has("agent_radius"):
 			navigation_polygon.agent_radius = float(params["agent_radius"])
 		region_2d.navigation_polygon = navigation_polygon
 		region_2d.bake_navigation_polygon(false)
+		var polygon_save_error := _finish_baking(region_2d, "navigation_polygon", previous_polygon, navigation_polygon)
+		if polygon_save_error != OK:
+			return WingmanError.new("SAVE_FAILED", "The navigation was baked, but %s could not be saved: %s." % [navigation_polygon.resource_path, error_string(polygon_save_error)])
 		var result_2d := {"baked": _context.describe_node_path(region_2d), "kind": "2d", "polygons": navigation_polygon.get_polygon_count(), "vertices": navigation_polygon.get_vertices().size(), "created_resource": created_polygon}
 		if navigation_polygon.get_polygon_count() == 0:
 			result_2d["warning"] = "Nothing was baked. Give an \"outline\" of the walkable area, or put TileMap layers / collision polygons under the region."
@@ -544,10 +565,27 @@ func _bake_navigation(params: Dictionary) -> Variant:
 	return WingmanError.new("NOT_A_NAVIGATION_REGION", "%s is not a NavigationRegion3D or NavigationRegion2D." % _context.describe_node_path(region), "Add a NavigationRegion3D (or 2D) with add_node first, put the floor under it, then bake.")
 
 
+func _is_resource_file(resource: Resource) -> bool:
+	return resource.resource_path != "" and not resource.resource_path.contains("::")
+
+
+## Makes the baked navigation an undo step, which also marks the scene as changed. A resource
+## that is a file of its own is saved instead.
+func _finish_baking(region: Node, property_name: String, previous_resource: Resource, baked_resource: Resource) -> Error:
+	if previous_resource == baked_resource:
+		return ResourceSaver.save(baked_resource)
+	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
+	undo_redo.create_action("Bake navigation", UndoRedo.MERGE_DISABLE, region)
+	undo_redo.add_do_property(region, property_name, baked_resource)
+	undo_redo.add_undo_property(region, property_name, previous_resource)
+	undo_redo.commit_action()
+	return OK
+
+
 ## A camera with a ready-made behavior. 2D: follow (smooth, follows its parent) or fixed.
 ## 3D: third_person (a spring arm behind the parent), top_down or side_view.
 func _setup_camera(params: Dictionary) -> Variant:
-	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	var parent: Variant = _context.find_node_to_change(String(params.get("parent_path", ".")))
 	if parent is WingmanError:
 		return parent
 	var is_3d := parent is Node3D
@@ -602,9 +640,24 @@ func _setup_camera(params: Dictionary) -> Variant:
 			created_nodes = [camera_3d]
 	else:
 		return WingmanError.new("INVALID_PRESET", "Unknown camera preset '%s'." % preset, "2D: follow, fixed. 3D: third_person, top_down, side_view.")
-	_add_nodes_with_undo(parent, top_node, created_nodes, "Add %s camera" % preset)
 	var camera_node: Node = created_nodes[created_nodes.size() - 1]
-	camera_node.set("enabled" if camera_node is Camera2D else "current", true)
+	var active_property := "enabled" if camera_node is Camera2D else "current"
+	camera_node.set(active_property, true)
+	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
+	undo_redo.create_action("Add %s camera" % preset, UndoRedo.MERGE_DISABLE, parent)
+	# Only one camera shows the game, and an older one would keep that place.
+	var switched_off: Array[String] = []
+	var other_cameras: Array[Node] = []
+	_collect_nodes_of_class(_context.get_edited_scene_root(), camera_node.get_class(), other_cameras)
+	for other_camera in other_cameras:
+		if other_camera.get(active_property) and other_camera.get_viewport() == parent.get_viewport() and _context.find_saving_problem(other_camera) == null:
+			undo_redo.add_do_property(other_camera, active_property, false)
+			undo_redo.add_undo_property(other_camera, active_property, true)
+			switched_off.append(_context.describe_node_path(other_camera))
+	_add_do_new_node(undo_redo, parent, top_node, created_nodes)
+	undo_redo.commit_action()
+	if not switched_off.is_empty():
+		result["switched_off"] = switched_off
 	result["added"] = _context.describe_node_path(camera_node)
 	result["class"] = camera_node.get_class()
 	return result
@@ -614,7 +667,7 @@ func _setup_camera(params: Dictionary) -> Variant:
 ## Items come from "items", cells from "fills" (boxes of cells) and "cells" (single cells).
 func _add_gridmap(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
-	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	var parent: Variant = _context.find_node_to_change(String(params.get("parent_path", ".")))
 	if parent is WingmanError:
 		return parent
 	var cell_conversion := ValueCodec.from_json_value(params.get("cell_size", [2, 2, 2]), TYPE_VECTOR3)
@@ -730,26 +783,30 @@ func _apply_mesh_size(mesh: PrimitiveMesh, shape_name: String, size: Vector3) ->
 
 
 ## A collision shape that matches the primitive mesh exactly.
-func _make_collision_shape(mesh: PrimitiveMesh, shape_name: String, size: Vector3, can_be_concave: bool) -> Shape3D:
+func _make_collision_shape(mesh: PrimitiveMesh, shape_name: String, can_be_concave: bool) -> Shape3D:
 	match shape_name:
 		"box":
 			var box_shape := BoxShape3D.new()
-			box_shape.size = size
+			box_shape.size = (mesh as BoxMesh).size
 			return box_shape
 		"sphere":
-			var sphere_shape := SphereShape3D.new()
-			sphere_shape.radius = size.x / 2.0
-			return sphere_shape
+			var sphere_mesh := mesh as SphereMesh
+			if is_equal_approx(sphere_mesh.height, sphere_mesh.radius * 2.0) and not sphere_mesh.is_hemisphere:
+				var sphere_shape := SphereShape3D.new()
+				sphere_shape.radius = sphere_mesh.radius
+				return sphere_shape
 		"capsule":
 			var capsule_shape := CapsuleShape3D.new()
-			capsule_shape.radius = size.x / 2.0
-			capsule_shape.height = maxf(size.y, size.x)
+			capsule_shape.radius = (mesh as CapsuleMesh).radius
+			capsule_shape.height = (mesh as CapsuleMesh).height
 			return capsule_shape
 		"cylinder":
-			var cylinder_shape := CylinderShape3D.new()
-			cylinder_shape.radius = size.x / 2.0
-			cylinder_shape.height = size.y
-			return cylinder_shape
+			var cylinder_mesh := mesh as CylinderMesh
+			if is_equal_approx(cylinder_mesh.top_radius, cylinder_mesh.bottom_radius):
+				var cylinder_shape := CylinderShape3D.new()
+				cylinder_shape.radius = cylinder_mesh.top_radius
+				cylinder_shape.height = cylinder_mesh.height
+				return cylinder_shape
 	return mesh.create_trimesh_shape() if can_be_concave else mesh.create_convex_shape()
 
 
@@ -794,6 +851,7 @@ func _local_rectangle_of(canvas_item: CanvasItem) -> Variant:
 		var polygon_rectangle := Rect2(polygon[0], Vector2.ZERO)
 		for point in polygon:
 			polygon_rectangle = polygon_rectangle.expand(point)
+		polygon_rectangle.position += (canvas_item as Polygon2D).offset
 		return polygon_rectangle
 	if canvas_item is TileMapLayer:
 		var layer: TileMapLayer = canvas_item
@@ -801,6 +859,12 @@ func _local_rectangle_of(canvas_item: CanvasItem) -> Variant:
 		if used_cells.size == Vector2i.ZERO or layer.tile_set == null:
 			return null
 		var tile_size := Vector2(layer.tile_set.tile_size)
+		if layer.tile_set.tile_shape != TileSet.TILE_SHAPE_SQUARE:
+			# Isometric and hexagonal rows are shifted, so the corner cells are not the edges.
+			var cells_rectangle := Rect2(layer.map_to_local(layer.get_used_cells()[0]), Vector2.ZERO)
+			for cell in layer.get_used_cells():
+				cells_rectangle = cells_rectangle.expand(layer.map_to_local(cell))
+			return cells_rectangle.grow_individual(tile_size.x / 2.0, tile_size.y / 2.0, tile_size.x / 2.0, tile_size.y / 2.0)
 		return Rect2(layer.map_to_local(used_cells.position) - tile_size / 2.0, Vector2(used_cells.size) * tile_size)
 	return null
 
@@ -819,10 +883,14 @@ func _collect_nodes_of_class(node: Node, class_name_text: String, found_nodes: A
 		_collect_nodes_of_class(child, class_name_text, found_nodes)
 
 
+## Only a node that can be changed here: not one inside an instanced scene.
 func _find_first_of_class(node: Node, class_name_text: String) -> Node:
 	var found_nodes: Array[Node] = []
 	_collect_nodes_of_class(node, class_name_text, found_nodes)
-	return found_nodes[0] if not found_nodes.is_empty() else null
+	for found_node in found_nodes:
+		if _context.find_saving_problem(found_node) == null:
+			return found_node
+	return null
 
 
 func _vector_to_array(vector: Vector3) -> Array:

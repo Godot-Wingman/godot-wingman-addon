@@ -71,7 +71,7 @@ func _write_shader(params: Dictionary) -> Variant:
 	result.merge(_collect_compile_errors(first_log_id))
 
 	if params.get("assign_to") is Dictionary:
-		var node: Variant = _context.find_node_in_edited_scene(String(params["assign_to"].get("node_path", "")))
+		var node: Variant = _context.find_node_to_change(String(params["assign_to"].get("node_path", "")))
 		if node is WingmanError:
 			return node
 		var property_name := String(params["assign_to"].get("property", _default_material_property(node)))
@@ -141,6 +141,10 @@ func _set_shader_parameters(params: Dictionary) -> Variant:
 		if found_material is WingmanError:
 			return found_material
 		material = found_material
+		if material.resource_path == "" or material.resource_path.contains("::"):
+			var node_with_material: Variant = _context.find_node_to_change(String(params.get("node_path", "")))
+			if node_with_material is WingmanError:
+				return node_with_material
 	if material.shader == null:
 		return WingmanError.new("NO_SHADER", "The ShaderMaterial has no shader yet.", "Use write_shader with assign_to first.")
 

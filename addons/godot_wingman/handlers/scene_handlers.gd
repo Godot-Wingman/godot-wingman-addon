@@ -8,6 +8,8 @@ extends RefCounted
 
 const WingmanError := preload("../utils/wingman_error.gd")
 const ValueCodec := preload("../utils/value_codec.gd")
+const NodePathUpdates := preload("../utils/node_path_updates.gd")
+const ProjectPath := preload("../utils/project_path.gd")
 const PropertyEditing := preload("../utils/property_editing.gd")
 const OpenSceneSnapshots := preload("../session/open_scene_snapshots.gd")
 
@@ -108,6 +110,8 @@ func _open_scene(params: Dictionary) -> Variant:
 	var scene_path := String(params.get("path", ""))
 	if not ResourceLoader.exists(scene_path):
 		return WingmanError.new("SCENE_NOT_FOUND", "No scene at '%s'." % scene_path, "Use list_files with filter \"*.tscn\" to find scenes.")
+	if not load(scene_path) is PackedScene:
+		return WingmanError.new("NOT_A_SCENE", "'%s' is not a scene." % scene_path, "Scripts are read with read_script; use list_files with filter \"*.tscn\" to find scenes.")
 	EditorInterface.open_scene_from_path(scene_path)
 	await _context.get_scene_tree().process_frame
 	_show_matching_view()
@@ -146,7 +150,11 @@ func _save_scene(params: Dictionary) -> Variant:
 	var save_error := EditorInterface.save_scene()
 	if save_error != OK:
 		return WingmanError.new("SAVE_FAILED", "Saving failed: %s." % error_string(save_error), "A new scene needs a path: pass path, for example \"res://levels/level_1.tscn\".")
-	return {"saved": _context.get_edited_scene_root().scene_file_path}
+	var saved_path: String = _context.get_edited_scene_root().scene_file_path
+	# save_scene() also says OK when Godot could not write the scene.
+	if OpenSceneSnapshots.get_unsaved_scene_paths().has(saved_path):
+		return WingmanError.new("SAVE_FAILED", "Godot could not save '%s'; the file still has the old scene." % saved_path, "Read get_logs with levels [\"error\"] to see why.")
+	return {"saved": saved_path}
 
 
 func _create_scene(params: Dictionary) -> Variant:
@@ -155,6 +163,8 @@ func _create_scene(params: Dictionary) -> Variant:
 		return WingmanError.new("INVALID_PATH", "The scene path must start with res:// and end with .tscn.")
 	if FileAccess.file_exists(scene_path) and not bool(params.get("overwrite", false)):
 		return WingmanError.new("ALREADY_EXISTS", "'%s' already exists." % scene_path, "Open it with open_scene, or pass overwrite: true.")
+	if OpenSceneSnapshots.get_unsaved_scene_paths().has(scene_path):
+		return WingmanError.new("UNSAVED_CHANGES", "'%s' is open with unsaved changes." % scene_path, "Save it with save_scene, or close it with close_scene (discard_changes: true) first.")
 
 	var root_type := String(params.get("root_type", "Node2D"))
 	var root_node: Variant = instantiate_node_type(root_type)
@@ -175,6 +185,11 @@ func _create_scene(params: Dictionary) -> Variant:
 		return WingmanError.new("SAVE_FAILED", "Could not save '%s': %s." % [scene_path, error_string(save_error)])
 
 	EditorInterface.get_resource_filesystem().update_file(scene_path)
+	if EditorInterface.get_open_scenes().has(scene_path):
+		# Its tab still shows the old scene, and would save it over the new one.
+		ResourceLoader.load(scene_path, "", ResourceLoader.CACHE_MODE_REPLACE)
+		EditorInterface.reload_scene_from_path(scene_path)
+		await _context.get_scene_tree().process_frame
 	EditorInterface.open_scene_from_path(scene_path)
 	await _context.get_scene_tree().process_frame
 	_show_matching_view()
@@ -185,7 +200,7 @@ func _close_scene(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
 	if scene_root == null:
 		return WingmanError.new("NO_OPEN_SCENE", "No scene is open.")
-	var has_unsaved_changes := OpenSceneSnapshots.get_unsaved_scene_paths().has(scene_root.scene_file_path)
+	var has_unsaved_changes := scene_root.scene_file_path == "" or OpenSceneSnapshots.get_unsaved_scene_paths().has(scene_root.scene_file_path)
 	if has_unsaved_changes and not bool(params.get("discard_changes", false)):
 		return WingmanError.new("UNSAVED_CHANGES", "The scene has unsaved changes.", "Save it with save_scene first, or pass discard_changes: true.")
 	var closed_path := scene_root.scene_file_path
@@ -209,7 +224,7 @@ func _describe_root() -> Variant:
 
 func _add_node(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
-	var parent: Variant = _context.find_node_in_edited_scene(String(params.get("parent_path", ".")))
+	var parent: Variant = _context.find_node_to_change(String(params.get("parent_path", ".")))
 	if parent is WingmanError:
 		return parent
 
@@ -261,6 +276,9 @@ static func instantiate_node_type(node_type: String) -> Variant:
 		var packed_scene := load(node_type) as PackedScene
 		if packed_scene == null:
 			return WingmanError.new("NOT_A_SCENE", "'%s' is not a scene." % node_type)
+		var open_scene_path := EditorInterface.get_edited_scene_root().scene_file_path if EditorInterface.get_edited_scene_root() != null else ""
+		if open_scene_path != "" and _scene_uses(packed_scene.resource_path, open_scene_path, {}):
+			return WingmanError.new("SCENE_INSIDE_ITSELF", "'%s' is or contains the open scene, so it cannot be placed in it: the scene would contain itself, and Godot could not save it." % node_type)
 		return packed_scene.instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
 
 	if ClassDB.class_exists(node_type):
@@ -284,30 +302,51 @@ static func instantiate_node_type(node_type: String) -> Variant:
 	return WingmanError.new("UNKNOWN_TYPE", "Unknown node type '%s'." % node_type, "Class names are case-sensitive, for example \"CharacterBody2D\". Use search_docs to find the right class.")
 
 
+## True when a scene is `wanted_path` or has it somewhere inside.
+static func _scene_uses(scene_path: String, wanted_path: String, checked_paths: Dictionary) -> bool:
+	if scene_path == wanted_path:
+		return true
+	checked_paths[scene_path] = true
+	for dependency in ResourceLoader.get_dependencies(scene_path):
+		var used_path := ProjectPath.resolve(dependency.get_slice("::", 0))
+		if not used_path.begins_with("res://"):
+			used_path = dependency.get_slice("::", dependency.get_slice_count("::") - 1)
+		if used_path.get_extension() in ["tscn", "scn"] and not checked_paths.has(used_path) and _scene_uses(used_path, wanted_path, checked_paths):
+			return true
+	return false
+
+
 func _delete_nodes(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
 	var nodes_to_delete: Array[Node] = []
 	for node_path in params.get("node_paths", []):
-		var node: Variant = _context.find_node_in_edited_scene(String(node_path))
+		var node: Variant = _context.find_node_to_restructure(String(node_path))
 		if node is WingmanError:
 			return node
 		if node == scene_root:
 			return WingmanError.new("CANNOT_DELETE_ROOT", "The scene root cannot be deleted.", "Create a new scene with create_scene instead.")
-		nodes_to_delete.append(node)
+		if not nodes_to_delete.has(node):
+			nodes_to_delete.append(node)
 	if nodes_to_delete.is_empty():
 		return WingmanError.new("NOTHING_TO_DELETE", "node_paths is empty.")
 
 	var deleted_paths: Array[String] = []
+	for node in nodes_to_delete:
+		deleted_paths.append(_context.describe_node_path(node))
+	# What is inside a deleted node goes with it. From first to last in the scene, so that undo
+	# finds every place as it was.
+	nodes_to_delete = nodes_to_delete.filter(func(node: Node) -> bool: return not nodes_to_delete.any(func(other: Node) -> bool: return other.is_ancestor_of(node)))
+	nodes_to_delete.sort_custom(func(first: Node, second: Node) -> bool: return second.is_greater_than(first))
 	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
 	undo_redo.create_action("Delete %d node(s)" % nodes_to_delete.size())
 	for node in nodes_to_delete:
-		deleted_paths.append(_context.describe_node_path(node))
 		var parent := node.get_parent()
 		undo_redo.add_do_method(parent, "remove_child", node)
 		undo_redo.add_undo_method(parent, "add_child", node, true)
 		undo_redo.add_undo_method(parent, "move_child", node, node.get_index())
 		# Removing a node clears the owner of everything inside it; undo must restore them.
-		for owned_node in _collect_owned_nodes(node, scene_root):
+		# Without its owner a node is in the scene but missing from the saved file.
+		for owned_node in [node] + _collect_owned_nodes(node, scene_root):
 			undo_redo.add_undo_property(owned_node, "owner", scene_root)
 		undo_redo.add_undo_reference(node)
 	undo_redo.commit_action()
@@ -319,6 +358,9 @@ func _duplicate_node(params: Dictionary) -> Variant:
 	var original: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
 	if original is WingmanError:
 		return original
+	var saving_problem: Variant = _context.find_saving_problem(original.get_parent()) if original != scene_root else null
+	if saving_problem != null:
+		return saving_problem
 	if original == scene_root:
 		return WingmanError.new("CANNOT_DUPLICATE_ROOT", "The scene root cannot be duplicated.")
 
@@ -342,7 +384,7 @@ func _duplicate_node(params: Dictionary) -> Variant:
 
 func _move_node(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	var node: Variant = _context.find_node_to_restructure(String(params.get("node_path", "")))
 	if node is WingmanError:
 		return node
 	if node == scene_root:
@@ -352,7 +394,7 @@ func _move_node(params: Dictionary) -> Variant:
 	var old_index: int = node.get_index()
 	var new_parent: Node = old_parent
 	if params.has("new_parent_path"):
-		var found_parent: Variant = _context.find_node_in_edited_scene(String(params["new_parent_path"]))
+		var found_parent: Variant = _context.find_node_to_change(String(params["new_parent_path"]))
 		if found_parent is WingmanError:
 			return found_parent
 		new_parent = found_parent
@@ -363,8 +405,15 @@ func _move_node(params: Dictionary) -> Variant:
 	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
 	undo_redo.create_action("Move %s" % node.name)
 	if new_parent != old_parent:
+		# Godot would replace a name that is taken there with one like "@Node2D@19800".
+		var new_name := _find_free_name(String(node.name), new_parent)
+		NodePathUpdates.add_to_action(undo_redo, scene_root, node, new_name, new_parent)
+		if new_name != node.name:
+			undo_redo.add_do_property(node, "name", new_name)
 		undo_redo.add_do_method(node, "reparent", new_parent, bool(params.get("keep_global_transform", true)))
 		undo_redo.add_undo_method(node, "reparent", old_parent, bool(params.get("keep_global_transform", true)))
+		if new_name != node.name:
+			undo_redo.add_undo_property(node, "name", node.name)
 		undo_redo.add_undo_method(old_parent, "move_child", node, old_index)
 		for owned_node in [node] + owned_nodes:
 			undo_redo.add_do_property(owned_node, "owner", scene_root)
@@ -377,8 +426,19 @@ func _move_node(params: Dictionary) -> Variant:
 	return {"moved": _context.describe_node_path(node), "index": node.get_index()}
 
 
+## "Coin", or "Coin2" when the parent already has a "Coin".
+func _find_free_name(wanted_name: String, parent: Node) -> String:
+	var base_name := wanted_name.rstrip("0123456789")
+	var free_name := wanted_name
+	var number := maxi(int(wanted_name.trim_prefix(base_name)), 1)
+	while parent.has_node(NodePath(free_name)):
+		number += 1
+		free_name = base_name + str(number)
+	return free_name
+
+
 func _rename_node(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	var node: Variant = _context.find_node_to_restructure(String(params.get("node_path", "")))
 	if node is WingmanError:
 		return node
 	var new_name := String(params.get("new_name", "")).validate_node_name()
@@ -390,6 +450,7 @@ func _rename_node(params: Dictionary) -> Variant:
 
 	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
 	undo_redo.create_action("Rename %s to %s" % [node.name, new_name])
+	NodePathUpdates.add_to_action(undo_redo, _context.get_edited_scene_root(), node, new_name, parent)
 	undo_redo.add_do_property(node, "name", new_name)
 	undo_redo.add_undo_property(node, "name", node.name)
 	undo_redo.commit_action()
@@ -397,19 +458,21 @@ func _rename_node(params: Dictionary) -> Variant:
 
 
 func _select_nodes(params: Dictionary) -> Variant:
-	var selection := EditorInterface.get_selection()
-	selection.clear()
 	var selected_paths: Array[String] = []
-	var last_node: Node = null
+	var nodes: Array[Node] = []
 	for node_path in params.get("node_paths", []):
 		var node: Variant = _context.find_node_in_edited_scene(String(node_path))
 		if node is WingmanError:
 			return node
-		selection.add_node(node)
+		nodes.append(node)
 		selected_paths.append(_context.describe_node_path(node))
-		last_node = node
-	if last_node != null:
-		EditorInterface.edit_node(last_node)
+	# edit_node() also selects that one node only, so it comes first.
+	if not nodes.is_empty():
+		EditorInterface.edit_node(nodes.back())
+	var selection := EditorInterface.get_selection()
+	selection.clear()
+	for node in nodes:
+		selection.add_node(node)
 	return {"selected": selected_paths}
 
 
@@ -484,7 +547,7 @@ func _batch_edit(params: Dictionary) -> Variant:
 
 
 func _set_properties_for_batch(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", "")))
+	var node: Variant = _context.find_node_to_change(String(params.get("node_path", "")))
 	if node is WingmanError:
 		return node
 	var outcome := PropertyEditing.set_properties_with_undo(node, params.get("properties", {}), _context.get_undo_redo(), _context.get_edited_scene_root(), "Set properties of %s" % node.name)

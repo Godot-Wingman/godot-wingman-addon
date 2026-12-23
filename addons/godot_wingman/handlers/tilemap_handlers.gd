@@ -11,6 +11,8 @@ const ValueCodec := preload("../utils/value_codec.gd")
 
 ## Characters used to draw a layer as text; each different tile gets the next one.
 const GRID_CHARACTERS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#@$%&*+=?!"
+## Cells are saved as 16-bit numbers; a bigger one would land on another cell.
+const CELL_LIMITS := Rect2i(-32768, -32768, 65536, 65536)
 const MAXIMUM_GRID_CELLS := 6000
 const MAXIMUM_GRID_WIDTH := 120
 const MAXIMUM_LISTED_CELLS := 500
@@ -101,6 +103,17 @@ func _get_tilemap_info(params: Dictionary) -> Variant:
 ## cells of the image (fully transparent cells are skipped), optionally with a square
 ## collision shape on every tile.
 func _create_tileset(params: Dictionary) -> Variant:
+	if params.has("assign_to"):
+		# Checked first, so a bad layer leaves no half-done work.
+		var layer_to_assign: Variant = _find_layer(String(params["assign_to"]))
+		if layer_to_assign is WingmanError:
+			return layer_to_assign
+		var saving_problem: Variant = _context.find_saving_problem(layer_to_assign)
+		if saving_problem != null:
+			return saving_problem
+	var overwrite_problem: Variant = _context.find_overwrite_problem(String(params.get("path", "")), params)
+	if overwrite_problem != null:
+		return overwrite_problem
 	var texture_path := String(params.get("texture", ""))
 	if not ResourceLoader.exists(texture_path):
 		return WingmanError.new("FILE_NOT_FOUND", "No image at '%s'." % texture_path, "Use list_files with filter \"*.png\" to find tile sheets.")
@@ -156,11 +169,13 @@ func _create_tileset(params: Dictionary) -> Variant:
 
 	var save_path := String(params.get("path", ""))
 	if save_path != "":
+		var replaced_tile_set: Resource = load(save_path) if ResourceLoader.exists(save_path) else null
 		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(save_path.get_base_dir()))
 		var save_error := ResourceSaver.save(tile_set, save_path)
 		if save_error != OK:
 			return WingmanError.new("SAVE_FAILED", "Could not save '%s': %s." % [save_path, error_string(save_error)])
 		tile_set.take_over_path(save_path)
+		_context.replace_in_open_scenes(replaced_tile_set, tile_set)
 		EditorInterface.get_resource_filesystem().update_file(save_path)
 		result["saved"] = save_path
 
@@ -181,6 +196,9 @@ func _set_tiles(params: Dictionary) -> Variant:
 	var layer: Variant = _find_layer_with_tileset(String(params.get("node_path", "")))
 	if layer is WingmanError:
 		return layer
+	var saving_problem: Variant = _context.find_saving_problem(layer)
+	if saving_problem != null:
+		return saving_problem
 	var tile_set: TileSet = layer.tile_set
 	var default_source_id := tile_set.get_source_id(0) if tile_set.get_source_count() > 0 else -1
 
@@ -216,6 +234,10 @@ func _set_tiles(params: Dictionary) -> Variant:
 	if placements.is_empty() and erased_cells.is_empty():
 		return WingmanError.new("NOTHING_TO_DO", "Pass cells, rectangles or erase.")
 
+	for cell: Vector2i in placements.map(func(placement: Array) -> Vector2i: return placement[0]) + erased_cells:
+		if not CELL_LIMITS.has_point(cell):
+			return _cell_out_of_range(cell)
+
 	var data_before: PackedByteArray = layer.tile_map_data
 	for cell in erased_cells:
 		layer.erase_cell(cell)
@@ -231,6 +253,9 @@ func _paint_terrain(params: Dictionary) -> Variant:
 	var layer: Variant = _find_layer_with_tileset(String(params.get("node_path", "")))
 	if layer is WingmanError:
 		return layer
+	var saving_problem: Variant = _context.find_saving_problem(layer)
+	if saving_problem != null:
+		return saving_problem
 	var tile_set: TileSet = layer.tile_set
 	if tile_set.get_terrain_sets_count() == 0:
 		return WingmanError.new("NO_TERRAINS", "The TileSet has no terrain sets.", "Terrains are set up in the TileSet editor (Terrains tab, then paint peering bits on tiles). Use set_tiles to place tiles by hand.")
@@ -247,6 +272,8 @@ func _paint_terrain(params: Dictionary) -> Variant:
 			return WingmanError.new("TERRAIN_NOT_FOUND", "Terrain set %d has no terrain named '%s'." % [terrain_set, terrain_input], "Use get_tilemap_info to see the terrains.")
 	else:
 		terrain = int(terrain_input)
+	if terrain < -1 or terrain >= tile_set.get_terrains_count(terrain_set):
+		return WingmanError.new("TERRAIN_NOT_FOUND", "Terrain set %d has no terrain %d." % [terrain_set, terrain], "Use get_tilemap_info to see the terrains.")
 
 	var cells: Array[Vector2i] = []
 	for cell_input: Variant in params.get("cells", []):
@@ -261,14 +288,26 @@ func _paint_terrain(params: Dictionary) -> Variant:
 		cells.append_array(_cells_in_rectangle(rectangle))
 	if cells.is_empty():
 		return WingmanError.new("NOTHING_TO_DO", "Pass cells or a rectangle.")
+	for cell in cells:
+		if not CELL_LIMITS.has_point(cell):
+			return _cell_out_of_range(cell)
 
 	var data_before: PackedByteArray = layer.tile_map_data
 	if String(params.get("mode", "connect")) == "path":
 		layer.set_cells_terrain_path(cells, terrain_set, terrain)
 	else:
 		layer.set_cells_terrain_connect(cells, terrain_set, terrain)
+	# Godot leaves a cell empty, without a word, when no tile of the terrain fits there.
+	var empty_cells := cells.filter(func(cell: Vector2i) -> bool: return layer.get_cell_source_id(cell) == -1) if terrain >= 0 else []
+	if empty_cells.size() == cells.size():
+		layer.tile_map_data = data_before
+		return WingmanError.new("NO_TERRAIN_TILES", "No tile of this terrain fits these cells, so nothing was painted.", "Tiles must be assigned to the terrain first (TileSet editor, Terrains tab). Use set_tiles to place tiles by hand.")
 	_commit_cell_change(layer, data_before, "Paint terrain")
-	return {"painted": cells.size(), "terrain_set": terrain_set, "terrain": terrain, "used_cells": layer.get_used_cells().size()}
+	var result := {"painted": cells.size() - empty_cells.size(), "terrain_set": terrain_set, "terrain": terrain, "used_cells": layer.get_used_cells().size()}
+	if not empty_cells.is_empty():
+		result["left_empty"] = empty_cells.slice(0, 50).map(func(cell: Vector2i) -> Array: return [cell.x, cell.y])
+		result["note"] = "No tile of this terrain fits the cells in left_empty."
+	return result
 
 
 ## The cells of a layer, drawn as a text grid with a legend when the area is small.
@@ -307,8 +346,10 @@ func _get_tiles(params: Dictionary) -> Variant:
 			var tile_key := "source %d atlas %d,%d%s" % [source_id, atlas_coordinates.x, atlas_coordinates.y, "" if alternative == 0 else " alternative %d" % alternative]
 			if draw_grid:
 				if not characters_by_tile.has(tile_key):
-					var character_index := characters_by_tile.size()
-					characters_by_tile[tile_key] = GRID_CHARACTERS[character_index] if character_index < GRID_CHARACTERS.length() else "~"
+					if characters_by_tile.size() == GRID_CHARACTERS.length():
+						# More kinds of tiles than letters: a list says it all.
+						return _get_tiles(params.merged({"as_list": true}, true))
+					characters_by_tile[tile_key] = GRID_CHARACTERS[characters_by_tile.size()]
 					legend[characters_by_tile[tile_key]] = tile_key
 				row_text += characters_by_tile[tile_key]
 			elif listed_cells.size() < MAXIMUM_LISTED_CELLS:
@@ -349,7 +390,17 @@ func _parse_tile(description: Dictionary, tile_set: TileSet, default_source_id: 
 	var source := tile_set.get_source(source_id)
 	if source is TileSetAtlasSource and not source.has_tile(atlas_coordinates):
 		return WingmanError.new("TILE_NOT_FOUND", "Source %d has no tile at atlas %d,%d." % [source_id, atlas_coordinates.x, atlas_coordinates.y], "Use get_tilemap_info to see which atlas coordinates exist.")
+	# The flags for flipped and turned tiles are part of the number.
+	var alternative_id := alternative & ~(TileSetAtlasSource.TRANSFORM_FLIP_H | TileSetAtlasSource.TRANSFORM_FLIP_V | TileSetAtlasSource.TRANSFORM_TRANSPOSE)
+	if source is TileSetAtlasSource and not source.has_alternative_tile(atlas_coordinates, alternative_id):
+		return WingmanError.new("ALTERNATIVE_NOT_FOUND", "The tile at atlas %d,%d has no alternative %d." % [atlas_coordinates.x, atlas_coordinates.y, alternative_id], "Leave alternative out for the normal tile.")
+	if source is TileSetScenesCollectionSource and not source.has_scene_tile_id(alternative):
+		return WingmanError.new("SCENE_TILE_NOT_FOUND", "Source %d holds scenes, and none has the id %d." % [source_id, alternative], "For a scene tile, alternative is the id of the scene.")
 	return {"source_id": source_id, "atlas": atlas_coordinates, "alternative": alternative}
+
+
+func _cell_out_of_range(cell: Vector2i) -> WingmanError:
+	return WingmanError.new("CELL_OUT_OF_RANGE", "The cell %d,%d is outside what a TileMapLayer can save (-32768 to 32767)." % [cell.x, cell.y])
 
 
 ## {"from": [x, y], "to": [x, y]} (both corners included) as a Rect2i.

@@ -89,7 +89,7 @@ func _describe_settings(resource: Resource, scene_root: Node) -> Dictionary:
 
 
 func _set_properties(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", ".")))
+	var node: Variant = _context.find_node_to_change(String(params.get("node_path", ".")))
 	if node is WingmanError:
 		return node
 	var new_values: Variant = params.get("properties", {})
@@ -100,33 +100,46 @@ func _set_properties(params: Dictionary) -> Variant:
 	)
 	if outcome.has("errors"):
 		return WingmanError.new("INVALID_PROPERTY", "Nothing was changed. " + " ".join(outcome["errors"]))
-	return {"node": _context.describe_node_path(node), "changed": outcome["changed"]}
+	outcome["node"] = _context.describe_node_path(node)
+	return outcome
 
 
 func _reset_properties(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", ".")))
+	var node: Variant = _context.find_node_to_change(String(params.get("node_path", ".")))
 	if node is WingmanError:
 		return node
 	var default_values := {}
 	for property_name in params.get("names", []):
-		if PropertyEditing.find_property_information(node, String(property_name)).is_empty():
-			return WingmanError.new("INVALID_PROPERTY", "%s has no property '%s'." % [node.get_class(), property_name])
-		default_values[String(property_name)] = PropertyEditing.get_default_value(node, String(property_name))
+		var place := PropertyEditing.find_sub_property(node, String(property_name))
+		if place.has("error"):
+			return WingmanError.new("INVALID_PROPERTY", String(place["error"]))
+		# An instance goes back to what its own scene says, like the arrow in the Inspector does.
+		var scene_value: Array = _context.find_value_from_other_scene(node, String(property_name).get_slice(":", 0))
+		if not scene_value.is_empty() and not String(property_name).contains(":"):
+			default_values[String(property_name)] = scene_value[0]
+		elif not scene_value.is_empty() and not place["holder"] is Object and String(property_name).count(":") == 1:
+			default_values[String(property_name)] = scene_value[0][place["name"]]
+		else:
+			default_values[String(property_name)] = PropertyEditing.get_default_for_path(node, String(property_name))
 
 	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
 	undo_redo.create_action("Reset properties of %s" % node.name)
 	for property_name in default_values:
-		undo_redo.add_do_property(node, property_name, default_values[property_name])
-		undo_redo.add_undo_property(node, property_name, node.get(property_name))
+		undo_redo.add_do_method(node, "set_indexed", NodePath(property_name), default_values[property_name])
+		undo_redo.add_undo_method(node, "set_indexed", NodePath(property_name), node.get_indexed(NodePath(property_name)))
 	undo_redo.commit_action()
 	return {"node": _context.describe_node_path(node), "reset": default_values.keys()}
 
 
 ## Groups let scripts find nodes ("enemies", "coins"). Persistent groups are saved with the scene.
 func _set_groups(params: Dictionary) -> Variant:
-	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", ".")))
+	var node: Variant = _context.find_node_to_change(String(params.get("node_path", ".")))
 	if node is WingmanError:
 		return node
+	var fixed_groups: PackedStringArray = _context.get_groups_from_other_scene(node)
+	for group_name in params.get("remove", []):
+		if fixed_groups.has(String(group_name)):
+			return WingmanError.new("GROUP_FROM_OTHER_SCENE", "%s has the group '%s' from the scene it comes from. Removing it here would be lost when this scene is saved." % [node.name, group_name], "Remove it in that scene; this changes every copy.")
 	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
 	undo_redo.create_action("Change groups of %s" % node.name)
 	for group_name in params.get("add", []):
@@ -138,5 +151,7 @@ func _set_groups(params: Dictionary) -> Variant:
 			undo_redo.add_do_method(node, "remove_from_group", StringName(group_name))
 			undo_redo.add_undo_method(node, "add_to_group", StringName(group_name), true)
 	undo_redo.commit_action()
-	var groups: Array = node.get_groups().filter(func(group_name: StringName) -> bool: return not String(group_name).begins_with("_"))
+	# Names with "_" are mostly Godot's own, except the ones that were just asked for.
+	var added_groups: Array = params.get("add", [])
+	var groups: Array = node.get_groups().filter(func(group_name: StringName) -> bool: return not String(group_name).begins_with("_") or added_groups.has(String(group_name)))
 	return {"node": _context.describe_node_path(node), "groups": groups.map(func(group_name: StringName) -> String: return String(group_name))}
