@@ -13,8 +13,10 @@ extends RefCounted
 ##   appended to .godot/godot_wingman/activity.log; nothing leaves the computer. The log keeps
 ##   only when, which AI, which tool and how it ended. What the AI sent (a script, a node
 ##   name) and what came back stay in the panel's memory and are never written to the log.
-## - Checkpoints: before each change the project's text files are remembered, so the
-##   panel can put the project back to how it was before any step.
+## - Checkpoints (checkpoint_store.gd): before each change the project's text files are
+##   remembered, so the project can go back to how it was before any step. Like in a game,
+##   there are also saved ones: made by the person or an AI with a name, or by themselves
+##   every few minutes while something changes. They stay after the editor closes.
 ##
 ## - News for the AIs (notice_board.gd): undo, changes by hand, going back, messages.
 ##
@@ -29,9 +31,14 @@ signal messages_changed
 signal listening_changed
 
 const ConfirmationPrompt := preload("../ui/confirmation_prompt.gd")
+const ChangeHistory := preload("change_history.gd")
 const CheckpointStore := preload("checkpoint_store.gd")
 const NoticeBoard := preload("notice_board.gd")
 const EditorChangeWatcher := preload("editor_change_watcher.gd")
+const OpenSceneSnapshots := preload("open_scene_snapshots.gd")
+const ProjectPath := preload("../utils/project_path.gd")
+const SceneDiff := preload("../utils/scene_diff.gd")
+const TextDiff := preload("../utils/text_diff.gd")
 
 ## From the least to the most strict.
 const MODES: Array[String] = ["full", "confirm", "read-only"]
@@ -60,6 +67,35 @@ const CHAT_PATH := DATA_DIRECTORY + "/chat.json"
 ## Messages that no longer fit in chat.json (it keeps the newest MAXIMUM_MESSAGES) are
 ## appended here, one JSON object per line, and never deleted by the addon.
 const CHAT_HISTORY_PATH := DATA_DIRECTORY + "/chat-history.jsonl"
+const CHECKPOINT_DIRECTORY := "res://.wingman/checkpoints"
+const HISTORY_DIRECTORY := "res://.wingman/changes"
+## Where checkpoints were before 0.6.0.
+const OLD_CHECKPOINT_DIRECTORY := DATA_DIRECTORY + "/checkpoints"
+const AUTO_CHECKPOINT_SECONDS := 600.0
+const AUTO_CHECKPOINT_NAME := "Auto save"
+const AUTO_CHECKPOINT_MAKER := "Godot Wingman"
+const RUN_CHECKPOINT_NAME := "Before playing"
+## Files compared at most between two checkpoints.
+const MAXIMUM_COMPARED_FILES := 50
+## "made_by" of a checkpoint the person saved. Not "You": the AIs read the list too.
+const PERSON_AS_MAKER := "The person"
+const GO_BACK_TOOL := "go_back_to_checkpoint"
+## These act on the running game or on nothing in the project, so a step with them has no
+## changed files. (run_game adds the game bridge to project.godot, but only for a moment.)
+const TOOLS_THAT_CHANGE_NO_FILES: Array[String] = [
+	"launch_editor", "save_checkpoint", "run_game", "stop_game", "pause_game", "step_frames",
+	"set_time_scale", "press_input", "input_sequence", "mouse_click", "mouse_drag", "type_text",
+	"click_ui_element", "set_game_properties", "call_game_method", "execute_game_script",
+]
+## These only change the open scene and files named in their input. After any other tool the
+## whole project is compared, which takes longer in a big one.
+const TOOLS_THAT_NAME_THEIR_FILES: Array[String] = [
+	"save_scene", "create_scene", "add_node", "delete_nodes", "duplicate_node", "move_node",
+	"rename_node", "batch_edit", "set_properties", "reset_properties", "set_groups",
+	"create_script", "edit_script", "attach_script", "write_file", "set_tiles", "paint_terrain",
+	"set_layout_preset", "set_theme_overrides", "build_ui", "add_mesh", "look_at", "add_particles",
+	"setup_camera", "disconnect_signal",
+]
 const MAXIMUM_ACTIVITY_ENTRIES := 300
 const MAXIMUM_RESULT_LENGTH := 300
 const MAXIMUM_MESSAGES := 200
@@ -107,17 +143,21 @@ var default_mode := "full"
 ## "server_version", "tools_allowed": {tool name: true}}. "name" is shown to the person.
 var connections: Dictionary = {}
 var checkpoints: CheckpointStore
+## What the AIs changed, by date, also in earlier editor sessions.
+var history: ChangeHistory
 var notices := NoticeBoard.new()
 ## True while files are being put back, so the editor's reloads are not reported as
 ## the person's changes.
 var is_going_back := false
 ## Entries, oldest first: {id, time, client, connection_id, tool, title, input, status,
-## result, checkpoint_id, started_milliseconds}.
+## result, checkpoint_id, changed_files, started_milliseconds}. changed_files: the paths the
+## step changed; get_step_changes() says how. went_back_time: when the person went back to
+## before it.
 var activity: Array[Dictionary] = []
 ## The chat: what the AIs and the person wrote to each other, and events (AIs
 ## connecting, leaving, renamed, their mode changed), oldest first:
-## {id, time, sender, from_id, receiver, to_id, text, attachments, is_event, about_id,
-## read_by}. from_id and to_id are connection ids, NoticeBoard.PERSON for the person
+## {id, time, unix_time, sender, from_id, receiver, to_id, text, attachments, is_event,
+## about_id, read_by}. from_id and to_id are connection ids, NoticeBoard.PERSON for the person
 ## and EVERYONE for every AI. Events have from_id -1 and about_id the AI they concern.
 ## read_by: connection id -> clock time the AI got the message.
 var messages: Array[Dictionary] = []
@@ -131,6 +171,11 @@ var _saved_app_modes: Dictionary = {}
 ## AI app -> false when the person turned "Images" off for it (its model cannot see pictures).
 var _saved_app_images: Dictionary = {}
 var _next_activity_id := 1
+## Activity id -> what get_step_changes() said. Comparing takes time, and the chat, the list
+## and the history all ask.
+var _step_changes: Dictionary = {}
+## [entry, unix time] of ended steps that are not in the history yet.
+var _ended_steps: Array = []
 var _is_dialog_open := false
 ## The activity entry whose approval dialog is open now, or -1. Other waiting entries
 ## are in line behind it.
@@ -142,7 +187,9 @@ var _change_watcher: EditorChangeWatcher
 func _init(tree: SceneTree, addon_directory: String) -> void:
 	_tree = tree
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(DATA_DIRECTORY))
-	checkpoints = CheckpointStore.new(DATA_DIRECTORY.path_join("checkpoints"), addon_directory)
+	_delete_old_checkpoints()
+	checkpoints = CheckpointStore.new(CHECKPOINT_DIRECTORY, addon_directory)
+	history = ChangeHistory.new(HISTORY_DIRECTORY)
 	var settings := ConfigFile.new()
 	if settings.load(SETTINGS_PATH) == OK:
 		var saved_mode := String(settings.get_value("permissions", "mode", "full"))
@@ -162,6 +209,8 @@ func _init(tree: SceneTree, addon_directory: String) -> void:
 
 func shut_down() -> void:
 	_change_watcher.disconnect_from_editor()
+	_write_history()
+	checkpoints.close()
 
 
 ## The editor shows another scene: its undo history becomes the one to watch.
@@ -248,6 +297,18 @@ func get_ai_status(connection_id: int) -> String:
 			return AI_NEEDS_YOU
 		break
 	return AI_READY
+
+
+## The name of the AI of a conversation, also when it has left.
+func get_conversation_name(conversation_id: int) -> String:
+	if connections.has(conversation_id):
+		return String(connections[conversation_id]["name"])
+	for message in messages:
+		if int(message["from_id"]) == conversation_id:
+			return String(message["sender"])
+		if int(message["to_id"]) == conversation_id:
+			return String(message["receiver"])
+	return "AI"
 
 
 ## The name shown for a connection, or `fallback` when it is not connected.
@@ -382,7 +443,7 @@ func _save_settings() -> void:
 
 ## Decides whether a tool call may run, asking the person if needed, and takes a
 ## checkpoint first. Returns {"allowed": bool, "activity_id": int, "mode": String,
-## "reason": String}.
+## "reason": String}, and "invalid_input": true when it was refused for what the AI sent.
 func authorize(request: Dictionary) -> Dictionary:
 	var tool_name := String(request.get("tool", ""))
 	var caller: Dictionary = request.get("_caller", {}) if request.get("_caller") is Dictionary else {}
@@ -396,19 +457,37 @@ func authorize(request: Dictionary) -> Dictionary:
 		_update_entry(entry, STATUS_BLOCKED, "")
 		return _refusal(entry, effective_mode, "The person set this AI to read-only in the Godot Wingman panel, so it may only look.")
 
+	if tool_name == GO_BACK_TOOL:
+		# Kept until the call ends: a new automatic one could push it out while the person reads.
+		checkpoints.ids_in_use[entry["id"]] = int(tool_input.get("checkpoint_id", -1))
+		tool_input = _describe_going_back(int(tool_input.get("checkpoint_id", -1)))
+		if tool_input.is_empty():
+			_update_entry(entry, STATUS_FAILED, "no such checkpoint")
+			var refusal := _refusal(entry, effective_mode, "There is no checkpoint with this id. list_checkpoints shows the ones there are.")
+			refusal["invalid_input"] = true
+			return refusal
+
 	var tools_allowed: Dictionary = connections.get(connection_id, {}).get("tools_allowed", {})
-	if effective_mode == "confirm" and not tools_allowed.has(tool_name):
+	# For an update of Godot Wingman itself: asked every time.
+	var always_ask := bool(request.get("always_ask", false))
+	if effective_mode == "confirm" and (always_ask or not tools_allowed.has(tool_name)):
 		_update_entry(entry, STATUS_WAITING, "")
-		var answer := await _ask_person(entry, tool_input, float(request.get("timeout_seconds", ConfirmationPrompt.DEFAULT_TIMEOUT_SECONDS)))
-		if answer == ConfirmationPrompt.ANSWER_ALLOW_FOR_SESSION:
+		var answer := await _ask_person(entry, tool_input, float(request.get("timeout_seconds", ConfirmationPrompt.DEFAULT_TIMEOUT_SECONDS)), not always_ask)
+		if answer == ConfirmationPrompt.ANSWER_ALLOW_FOR_SESSION and not always_ask:
 			tools_allowed[tool_name] = true
 			connections_changed.emit()
-		elif answer != ConfirmationPrompt.ANSWER_ALLOW:
+		elif answer != ConfirmationPrompt.ANSWER_ALLOW and answer != ConfirmationPrompt.ANSWER_ALLOW_FOR_SESSION:
 			var no_answer := answer == ConfirmationPrompt.ANSWER_NO_ANSWER
 			_update_entry(entry, STATUS_DENIED, "no answer in time" if no_answer else "")
 			return _refusal(entry, effective_mode, "Nobody answered the approval dialog in the Godot editor in time." if no_answer else "The person at the Godot editor denied this change.")
 
+	while is_going_back:
+		await _tree.process_frame
 	entry["checkpoint_id"] = checkpoints.take()
+	# Going back saves the state before by itself.
+	if tool_name != GO_BACK_TOOL and _is_auto_checkpoint_due():
+		checkpoints.keep_step(entry["checkpoint_id"], AUTO_CHECKPOINT_NAME, AUTO_CHECKPOINT_MAKER)
+	entry["scene_path"] = _get_edited_scene_path()
 	# Start from the current undo state, so this call's changes are known to be the AI's.
 	_change_watcher.remember_current_state()
 	entry["started_milliseconds"] = Time.get_ticks_msec()
@@ -421,11 +500,15 @@ func finish(activity_id: int, succeeded: bool, result_text: String) -> void:
 	var entry := find_entry(activity_id)
 	if entry.is_empty():
 		return
+	checkpoints.ids_in_use.erase(activity_id)
 	var shortened_result := result_text.strip_edges().replace("\n", " ")
 	if shortened_result.length() > MAXIMUM_RESULT_LENGTH:
 		shortened_result = shortened_result.left(MAXIMUM_RESULT_LENGTH) + "..."
+	if entry["status"] == STATUS_RUNNING and not TOOLS_THAT_CHANGE_NO_FILES.has(entry["tool"]):
+		entry["changed_files"] = checkpoints.record_step_end(entry["checkpoint_id"], _get_files_to_compare(entry))
 	_update_entry(entry, STATUS_DONE if succeeded else STATUS_FAILED, shortened_result)
 	_append_to_log_file(entry)
+	_plan_history(entry)
 
 
 ## The newest AI tool call that is still running, or {} when none is.
@@ -534,6 +617,7 @@ func _add_message(fields: Dictionary) -> Dictionary:
 	var message := {
 		"id": _next_message_id,
 		"time": Time.get_time_string_from_system().left(5),
+		"unix_time": Time.get_unix_time_from_system(),
 		"sender": "",
 		"from_id": -1,
 		"receiver": "",
@@ -612,6 +696,7 @@ func _load_chat() -> void:
 		if not message.get("attachments") is Array:
 			message["attachments"] = []
 		message["is_event"] = bool(message.get("is_event", false))
+		message["unix_time"] = float(message.get("unix_time", 0.0))
 		messages.append(message)
 	while messages.size() > MAXIMUM_MESSAGES:
 		_archive_message(messages.pop_front())
@@ -650,49 +735,269 @@ func find_entry(activity_id: int) -> Dictionary:
 	return {}
 
 
+## The steps of one AI that changed files, oldest first.
+func get_steps_with_changes(connection_id: int) -> Array:
+	return activity.filter(func(entry: Dictionary) -> bool:
+		return int(entry["connection_id"]) == connection_id and not Array(entry["changed_files"]).is_empty())
+
+
 ## What going back to before a step would change: {"changed": [...], "removed": [...]}.
 func preview_going_back(activity_id: int) -> Dictionary:
 	var entry := find_entry(activity_id)
 	var checkpoint_id := int(entry.get("checkpoint_id", -1))
-	if not checkpoints.has_checkpoint(checkpoint_id):
-		return {}
 	return checkpoints.preview_restore(checkpoint_id)
 
 
-## Puts every text file back as it was before the step, then updates the editor: open
-## scenes are reloaded, project settings and import options applied. Unsaved changes
-## in open scenes are lost. Returns {"changed", "removed", "failed"} or {} when the
-## step has no checkpoint.
+## Puts the project back as it was before the step (see _go_back). Returns {} when the step
+## has no checkpoint.
 func go_back_to_before(activity_id: int) -> Dictionary:
 	var entry := find_entry(activity_id)
 	var checkpoint_id := int(entry.get("checkpoint_id", -1))
 	if not checkpoints.has_checkpoint(checkpoint_id):
 		return {}
-	is_going_back = true
-	var project_file_before := FileAccess.get_file_as_string("res://project.godot")
-	var outcome := checkpoints.restore(checkpoint_id)
-	var changed_paths: Array = outcome["changed"]
-	if changed_paths.has("res://project.godot"):
-		_apply_restored_project_settings(project_file_before, FileAccess.get_file_as_string("res://project.godot"))
-	await _refresh_editor_after_restore(changed_paths)
-	_change_watcher.remember_current_state()
-	is_going_back = false
-	notices.report_went_back("step %d (\"%s\" by %s)" % [activity_id, entry["title"], entry["client"]], outcome)
-
-	var restore_entry := _add_entry("You", "go_back", "Went back to before step %d" % activity_id, {})
-	_update_entry(restore_entry, STATUS_DONE if Array(outcome["failed"]).is_empty() else STATUS_FAILED,
-		"%d files restored, %d removed, %d failed" % [changed_paths.size(), Array(outcome["removed"]).size(), Array(outcome["failed"]).size()])
-	_append_to_log_file(restore_entry)
+	var outcome := await _go_back(checkpoint_id, NoticeBoard.PERSON, "The person", "before step %d (\"%s\" by %s)" % [activity_id, entry["title"], entry["client"]])
+	if not outcome.is_empty() and int(outcome["saved_first"]) != CheckpointStore.NOT_SAVED:
+		entry["went_back_time"] = Time.get_time_string_from_system().left(5)
+	_add_went_back_entry("Went back to before step %d" % activity_id, outcome)
 	return outcome
 
 
-func clear_activity() -> void:
-	activity.clear()
-	activity_changed.emit()
+## Puts the project back as it was at a saved checkpoint (see _go_back). `from_connection` is
+## the AI that asked for it, or NoticeBoard.PERSON. Returns {} when there is no such checkpoint.
+func go_back_to_checkpoint(checkpoint_id: int, from_connection: int = NoticeBoard.PERSON) -> Dictionary:
+	var checkpoint := checkpoints.find_saved(checkpoint_id)
+	if checkpoint.is_empty() or not checkpoints.has_checkpoint(checkpoint_id):
+		return {}
+	var is_person := from_connection == NoticeBoard.PERSON
+	var who := "The person" if is_person else get_connection_name(from_connection, "AI")
+	var outcome := await _go_back(checkpoint_id, from_connection, who, "the checkpoint \"%s\"" % checkpoint["name"])
+	# What an AI does is in the list already, as its tool call.
+	if is_person:
+		_add_went_back_entry("Went back to the checkpoint \"%s\"" % checkpoint["name"], outcome)
+	return outcome
+
+
+## Saves a checkpoint with a name. Returns it, or {} when it could not be written.
+func save_checkpoint(checkpoint_name: String, made_by: String) -> Dictionary:
+	return checkpoints.find_saved(checkpoints.save(CheckpointStore.KIND_MANUAL, checkpoint_name, made_by))
+
+
+## Saves a checkpoint by itself, when something changed since the last one.
+func auto_save_checkpoint() -> bool:
+	return checkpoints.save_if_changed(CheckpointStore.KIND_AUTO, AUTO_CHECKPOINT_NAME, AUTO_CHECKPOINT_MAKER) > CheckpointStore.NOT_NEEDED
+
+
+## The game is about to start, by the person or by an AI. When a run shows that something broke,
+## this is the way back.
+func save_checkpoint_before_run() -> void:
+	if not is_going_back:
+		checkpoints.save_if_changed(CheckpointStore.KIND_RUN, RUN_CHECKPOINT_NAME, AUTO_CHECKPOINT_MAKER)
+
+
+## False while the project is changing or a game starts (project.godot then has the game
+## bridge in it), so an automatic checkpoint would be half of something.
+func is_calm() -> bool:
+	return (not is_going_back and get_running_ai_call().is_empty() and not EditorInterface.is_playing_scene()
+		and not EditorInterface.get_resource_filesystem().is_scanning())
+
+
+## Open work that no checkpoint has, as sentences.
+func describe_what_checkpoints_miss() -> PackedStringArray:
+	var sentences := PackedStringArray()
+	var never_saved_scenes := OpenSceneSnapshots.get_never_saved_scenes()
+	if not never_saved_scenes.is_empty():
+		sentences.append("Not included, because these scenes were never saved to a file: %s." % ", ".join(never_saved_scenes))
+	var unsaved_scripts := OpenSceneSnapshots.get_unsaved_scripts()
+	if not unsaved_scripts.is_empty():
+		sentences.append("Included as they are on disk, because the Script editor has unsaved text: %s." % ", ".join(unsaved_scripts))
+	return sentences
+
+
+## What a step changed: [{"path", "change": "added" | "changed" | "deleted", "added_lines",
+## "removed_lines", "is_cut", "lines", "nodes", "is_too_big"}]. See describe_file_change().
+func get_step_changes(activity_id: int) -> Array[Dictionary]:
+	if _step_changes.has(activity_id):
+		return _step_changes[activity_id]
+	var entry := find_entry(activity_id)
+	var files: Array[Dictionary] = []
+	for change in checkpoints.read_step_changes(int(entry.get("checkpoint_id", -1))):
+		files.append(describe_file_change(change))
+	# A step that still runs has no changes yet.
+	if entry.get("status", "") in [STATUS_DONE, STATUS_FAILED]:
+		_step_changes[activity_id] = files
+	return files
+
+
+## The different lines (text_diff.gd) and, for scenes, nodes (scene_diff.gd) of a file, from
+## its text before and after.
+static func describe_file_change(change: Dictionary) -> Dictionary:
+	var file := {"path": change["path"], "change": change["change"], "is_too_big": change["is_too_big"], "nodes": []}
+	if change["is_too_big"]:
+		file.merge(TextDiff.compare(null, null))
+		return file
+	file.merge(TextDiff.compare(change["before"], change["after"]))
+	if String(change["path"]).get_extension() == "tscn":
+		file["nodes"] = SceneDiff.compare(change["before"], change["after"])
+	return file
+
+
+## What is different between two saved checkpoints, or between one and the project now
+## (CheckpointStore.PROJECT_NOW). Always from the older to the newer one. Returns {"older",
+## "newer": the checkpoints, {} for the project now; "total": how many files; "changes": the
+## first ones, for describe_file_change()}, or {} when one of them cannot be read.
+func compare_checkpoints(first_id: int, second_id: int) -> Dictionary:
+	var ids := [first_id, second_id]
+	var get_age_order := func(checkpoint_id: int) -> float:
+		return INF if checkpoint_id == CheckpointStore.PROJECT_NOW else float(checkpoints.find_saved(checkpoint_id).get("unix_time", 0.0))
+	ids.sort_custom(func(first: int, second: int) -> bool: return get_age_order.call(first) < get_age_order.call(second))
+	var differences := checkpoints.list_differences(ids[0], ids[1], MAXIMUM_COMPARED_FILES)
+	if not differences.is_empty():
+		differences["older"] = checkpoints.find_saved(ids[0])
+		differences["newer"] = checkpoints.find_saved(ids[1])
+	return differences
+
+
+## The history gets a step after the AI has its answer: comparing files takes time.
+func _plan_history(entry: Dictionary) -> void:
+	var is_done: bool = entry["status"] == STATUS_DONE
+	var has_changes := not Array(entry["changed_files"]).is_empty()
+	if TOOLS_THAT_CHANGE_NO_FILES.has(entry["tool"]):
+		return
+	# A scene that was saved again is not a change. In a binary scene nobody can tell.
+	if is_done and not has_changes and TOOLS_THAT_NAME_THEIR_FILES.has(entry["tool"]) and not _is_binary_scene_edit(entry):
+		return
+	if _ended_steps.is_empty():
+		_write_history.call_deferred()
+	_ended_steps.append([entry, Time.get_unix_time_from_system()])
+
+
+## True when the step worked in a binary scene (.scn), which checkpoints cannot read.
+static func _is_binary_scene_edit(entry: Dictionary) -> bool:
+	return entry["tool"] != "save_scene" and String(entry.get("scene_path", "")).get_extension().to_lower() == "scn"
+
+
+func _write_history() -> void:
+	var ended_steps := _ended_steps
+	_ended_steps = []
+	for ended_step: Array in ended_steps:
+		var entry: Dictionary = ended_step[0]
+		history.add(format_time(ended_step[1]).get_slice(" ", 0), {
+			"unix_time": ended_step[1],
+			"client": entry["client"],
+			"tool": entry["tool"],
+			"title": entry["title"],
+			"status": entry["status"],
+			"result": entry["result"],
+			"file_count": Array(entry["changed_files"]).size(),
+			"files": get_step_changes(entry["id"]),
+			"is_binary_scene": Array(entry["changed_files"]).is_empty() and _is_binary_scene_edit(entry),
+		}, entry["id"])
+
+
+func _is_auto_checkpoint_due() -> bool:
+	var saved := checkpoints.list_saved()
+	return saved.is_empty() or Time.get_unix_time_from_system() - float(saved[0]["unix_time"]) > AUTO_CHECKPOINT_SECONDS
+
+
+## What the approval dialog shows instead of only an id, or {} when there is no such checkpoint.
+func _describe_going_back(checkpoint_id: int) -> Dictionary:
+	var checkpoint := checkpoints.find_saved(checkpoint_id)
+	var planned_changes := checkpoints.preview_restore(checkpoint_id) if not checkpoint.is_empty() else {}
+	if planned_changes.is_empty():
+		return {}
+	return {
+		"checkpoint": checkpoint["name"],
+		"saved": format_time(checkpoint["unix_time"]),
+		"files put back": planned_changes["changed"],
+		"files deleted, because they were made later": planned_changes["removed"],
+		"note": "How the project is now is saved as a checkpoint first.",
+	}
+
+
+static func format_time(unix_time: float) -> String:
+	var minutes_from_utc := int(Time.get_time_zone_from_system()["bias"])
+	return Time.get_datetime_string_from_unix_time(int(unix_time) + minutes_from_utc * 60, true)
+
+
+static func _get_edited_scene_path() -> String:
+	var scene_root := EditorInterface.get_edited_scene_root()
+	return scene_root.scene_file_path if is_instance_valid(scene_root) else ""
+
+
+## The files a step may have changed, or null for "any file".
+func _get_files_to_compare(entry: Dictionary) -> Variant:
+	if not TOOLS_THAT_NAME_THEIR_FILES.has(entry["tool"]):
+		return null
+	var file_paths := [entry.get("scene_path", ""), _get_edited_scene_path()]
+	_collect_named_files(JSON.parse_string(entry["input"]), file_paths)
+	return file_paths.filter(func(file_path: String) -> bool: return file_path != "")
+
+
+static func _collect_named_files(value: Variant, file_paths: Array) -> void:
+	if value is String:
+		if not value.contains("\n") and value.get_extension() != "":
+			file_paths.append(ProjectPath.resolve(value).get_slice("::", 0))
+	elif value is Array:
+		for element: Variant in value:
+			_collect_named_files(element, file_paths)
+	elif value is Dictionary:
+		for element: Variant in value.values():
+			_collect_named_files(element, file_paths)
+
+
+## Puts every text file back as it was at a checkpoint, then updates the editor: open
+## scenes are reloaded, project settings and import options applied. The state before is
+## saved as a checkpoint first, so this can be undone; when that fails nothing is changed.
+## Returns {"changed", "removed", "failed", "saved_first": id of that checkpoint}.
+func _go_back(checkpoint_id: int, from_connection: int, who: String, target: String) -> Dictionary:
+	while is_going_back:
+		await _tree.process_frame
+	is_going_back = true
+	checkpoints.ids_in_use["going back"] = checkpoint_id
+	var saved_first := checkpoints.save_if_changed(CheckpointStore.KIND_AUTO, "Before going back to %s" % target, AUTO_CHECKPOINT_MAKER)
+	checkpoints.ids_in_use.erase("going back")
+	if saved_first == CheckpointStore.NOT_SAVED:
+		is_going_back = false
+		return {"changed": [], "removed": [], "failed": [], "saved_first": saved_first}
+	if saved_first == CheckpointStore.NOT_NEEDED:
+		saved_first = checkpoints.list_saved()[0]["id"]
+	var project_file_before := FileAccess.get_file_as_string("res://project.godot")
+	var outcome := checkpoints.restore(checkpoint_id)
+	if outcome.is_empty():
+		is_going_back = false
+		return {}
+	outcome["saved_first"] = saved_first
+	var changed_paths: Array = outcome["changed"]
+	if changed_paths.has("res://project.godot"):
+		apply_changed_project_settings(project_file_before, FileAccess.get_file_as_string("res://project.godot"))
+	await refresh_editor_after_file_changes(changed_paths)
+	_change_watcher.remember_current_state()
+	is_going_back = false
+	notices.report_went_back(from_connection, who, target, outcome)
+	return outcome
+
+
+func _add_went_back_entry(title: String, outcome: Dictionary) -> void:
+	if outcome.is_empty():
+		return
+	var entry := _add_entry("You", "go_back", title, {})
+	var is_complete := Array(outcome["failed"]).is_empty() and int(outcome["saved_first"]) != CheckpointStore.NOT_SAVED
+	_update_entry(entry, STATUS_DONE if is_complete else STATUS_FAILED,
+		"%d files restored, %d removed, %d failed" % [Array(outcome["changed"]).size(), Array(outcome["removed"]).size(), Array(outcome["failed"]).size()])
+	_append_to_log_file(entry)
+	_plan_history(entry)
+
+
+static func _delete_old_checkpoints() -> void:
+	if not DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(OLD_CHECKPOINT_DIRECTORY)):
+		return
+	for file_name in DirAccess.get_files_at(OLD_CHECKPOINT_DIRECTORY):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(OLD_CHECKPOINT_DIRECTORY.path_join(file_name)))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(OLD_CHECKPOINT_DIRECTORY))
 
 
 ## Only one approval dialog at a time: two AIs (or parallel calls) wait in line.
-func _ask_person(entry: Dictionary, tool_input: Dictionary, timeout_seconds: float) -> String:
+func _ask_person(entry: Dictionary, tool_input: Dictionary, timeout_seconds: float, can_allow_for_session: bool) -> String:
 	var deadline_milliseconds := Time.get_ticks_msec() + int(timeout_seconds * 1000.0)
 	while _is_dialog_open:
 		if Time.get_ticks_msec() > deadline_milliseconds:
@@ -700,13 +1005,13 @@ func _ask_person(entry: Dictionary, tool_input: Dictionary, timeout_seconds: flo
 		await _tree.process_frame
 	# Another dialog may have allowed this tool for the session while we waited.
 	var tools_allowed: Dictionary = connections.get(int(entry["connection_id"]), {}).get("tools_allowed", {})
-	if tools_allowed.has(entry["tool"]):
+	if can_allow_for_session and tools_allowed.has(entry["tool"]):
 		return ConfirmationPrompt.ANSWER_ALLOW
 	_is_dialog_open = true
 	open_approval_entry_id = int(entry["id"])
 	activity_changed.emit()
 	var remaining_seconds := maxf(1.0, (deadline_milliseconds - Time.get_ticks_msec()) / 1000.0)
-	var answer: String = await ConfirmationPrompt.ask_about_tool(entry["client"], entry["tool"], entry["title"], tool_input, remaining_seconds)
+	var answer: String = await ConfirmationPrompt.ask_about_tool(entry["client"], entry["tool"], entry["title"], tool_input, remaining_seconds, can_allow_for_session)
 	_is_dialog_open = false
 	open_approval_entry_id = -1
 	return answer
@@ -725,11 +1030,12 @@ func _add_entry(client_name: String, tool_name: String, title: String, tool_inpu
 		"status": STATUS_RUNNING,
 		"result": "",
 		"checkpoint_id": -1,
+		"changed_files": [],
 	}
 	_next_activity_id += 1
 	activity.append(entry)
 	while activity.size() > MAXIMUM_ACTIVITY_ENTRIES:
-		activity.pop_front()
+		_step_changes.erase(activity.pop_front()["id"])
 	activity_changed.emit()
 	return entry
 
@@ -741,7 +1047,9 @@ func _update_entry(entry: Dictionary, status: String, result_text: String) -> vo
 
 
 func _refusal(entry: Dictionary, effective_mode: String, reason: String) -> Dictionary:
+	checkpoints.ids_in_use.erase(entry["id"])
 	_append_to_log_file(entry)
+	_plan_history(entry)
 	return {"allowed": false, "activity_id": entry["id"], "mode": effective_mode, "reason": reason}
 
 
@@ -753,19 +1061,16 @@ func _append_to_log_file(entry: Dictionary) -> void:
 		return
 	log_file.seek_end()
 	var logged_entry := entry.duplicate()
-	logged_entry.erase("input")
-	logged_entry.erase("result")
-	logged_entry.erase("checkpoint_id")
-	logged_entry.erase("connection_id")
-	logged_entry.erase("started_milliseconds")
+	for private_key: String in ["input", "result", "checkpoint_id", "connection_id", "started_milliseconds", "changed_files", "scene_path"]:
+		logged_entry.erase(private_key)
 	log_file.store_line(JSON.stringify(logged_entry))
 	log_file.close()
 
 
 ## The editor keeps project settings in memory and writes them back on save, so a
 ## restored project.godot alone would be overwritten. Apply the restored values to the
-## in-memory settings instead, and remove settings that were added after the checkpoint.
-func _apply_restored_project_settings(text_before: String, restored_text: String) -> void:
+## in-memory settings instead, and remove settings the new text does not have.
+func apply_changed_project_settings(text_before: String, restored_text: String) -> void:
 	var settings_before := _read_settings(text_before)
 	var restored_settings := _read_settings(restored_text)
 	for setting_name: String in restored_settings:
@@ -794,7 +1099,8 @@ static func _read_settings(project_file_text: String) -> Dictionary:
 	return settings
 
 
-func _refresh_editor_after_restore(changed_paths: Array) -> void:
+## Shows files that changed on disk in the editor too: open scenes are loaded again.
+func refresh_editor_after_file_changes(changed_paths: Array) -> void:
 	var file_system := EditorInterface.get_resource_filesystem()
 	file_system.scan()
 	while file_system.is_scanning():

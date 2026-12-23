@@ -6,6 +6,7 @@ extends RefCounted
 const WingmanError := preload("../utils/wingman_error.gd")
 const ValueCodec := preload("../utils/value_codec.gd")
 const InputEventText := preload("../utils/input_event_text.gd")
+const ProjectPath := preload("../utils/project_path.gd")
 
 const INPUT_SETTING_PREFIX := "input/"
 const AUTOLOAD_SETTING_PREFIX := "autoload/"
@@ -83,7 +84,7 @@ func _set_project_settings(params: Dictionary) -> Variant:
 
 #region Input map
 
-func _get_input_map(params: Dictionary) -> Dictionary:
+func _get_input_map(params: Dictionary) -> Variant:
 	var include_builtin := bool(params.get("include_builtin", false))
 	var actions := {}
 	for property in ProjectSettings.get_property_list():
@@ -139,7 +140,7 @@ func _remove_input_action(params: Dictionary) -> Variant:
 
 #region Autoloads and plugins
 
-func _list_autoloads(_params: Dictionary) -> Dictionary:
+func _list_autoloads(_params: Dictionary) -> Variant:
 	var autoloads := []
 	for property in ProjectSettings.get_property_list():
 		var setting_name := String(property["name"])
@@ -149,7 +150,8 @@ func _list_autoloads(_params: Dictionary) -> Dictionary:
 		# A leading "*" means "enabled as a global singleton".
 		autoloads.append({
 			"name": setting_name.trim_prefix(AUTOLOAD_SETTING_PREFIX),
-			"path": stored_path.trim_prefix("*"),
+			# Godot stores a uid; the file is what tells something.
+			"path": ProjectPath.resolve(stored_path.trim_prefix("*")),
 			"global_name": stored_path.begins_with("*"),
 		})
 	return {"autoloads": autoloads}
@@ -174,7 +176,7 @@ func _remove_autoload(params: Dictionary) -> Variant:
 	return {"removed": autoload_name}
 
 
-func _list_plugins(_params: Dictionary) -> Dictionary:
+func _list_plugins(_params: Dictionary) -> Variant:
 	var plugins := []
 	var addons_directory := DirAccess.open("res://addons")
 	if addons_directory == null:

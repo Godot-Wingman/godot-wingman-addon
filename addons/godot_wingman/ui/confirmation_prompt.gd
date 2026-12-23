@@ -49,13 +49,15 @@ static func ask_about_tool(
 	tool_name: String,
 	tool_title: String,
 	tool_input: Dictionary,
-	timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+	timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+	can_allow_for_session: bool = true
 ) -> String:
 	var dialog := ConfirmationDialog.new()
 	dialog.title = "Godot Wingman: the AI wants to make a change"
 	dialog.ok_button_text = "Allow"
 	dialog.cancel_button_text = "Deny"
-	dialog.add_button("Allow \"%s\" for this session" % tool_name, false, ANSWER_ALLOW_FOR_SESSION)
+	if can_allow_for_session:
+		dialog.add_button("Allow \"%s\" for this session" % tool_name, false, ANSWER_ALLOW_FOR_SESSION)
 	var editor_scale := EditorInterface.get_editor_scale()
 	dialog.min_size = Vector2i(Vector2(560, 300) * editor_scale)
 	dialog.add_child(_build_content(client_name, tool_name, tool_title, tool_input, editor_scale))

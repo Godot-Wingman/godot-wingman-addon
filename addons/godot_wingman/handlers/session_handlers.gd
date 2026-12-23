@@ -6,10 +6,14 @@ extends RefCounted
 ## The MCP server calls authorize_tool_call before every tool that changes something
 ## and finish_tool_call after it. tell_other_ais uses post_message_to_other_ais,
 ## reply_to_person and wait_for_person_message are the AI's side of the panel's chat.
+## save_checkpoint, list_checkpoints and go_back_to_checkpoint are tools of the same name.
 ## The other methods exist for tests and for the server's own use.
 
 const WingmanError := preload("../utils/wingman_error.gd")
 const WingmanSession := preload("../session/wingman_session.gd")
+
+## How many changed files list_checkpoints names for each checkpoint.
+const MAXIMUM_LISTED_FILES := 5
 
 var _context: RefCounted
 
@@ -26,6 +30,13 @@ func register_methods(dispatcher: RefCounted) -> void:
 	dispatcher.register_method("get_connection_settings", _get_connection_settings)
 	dispatcher.register_method("set_editor_send_images", _set_editor_send_images)
 	dispatcher.register_method("go_back_to_before_step", _go_back_to_before_step)
+	dispatcher.register_method("get_step_changes", _get_step_changes)
+	dispatcher.register_method("save_checkpoint", _save_checkpoint)
+	dispatcher.register_method("auto_save_checkpoint", _auto_save_checkpoint)
+	dispatcher.register_method("list_checkpoints", _list_checkpoints)
+	dispatcher.register_method("go_back_to_checkpoint", _go_back_to_checkpoint)
+	dispatcher.register_method("rename_checkpoint", _rename_checkpoint)
+	dispatcher.register_method("delete_checkpoint", _delete_checkpoint)
 	dispatcher.register_method("post_message_to_other_ais", _post_message_to_other_ais)
 	dispatcher.register_method("rename_ai", _rename_ai)
 	dispatcher.register_method("reply_to_person", _reply_to_person)
@@ -111,7 +122,80 @@ func _go_back_to_before_step(params: Dictionary) -> Variant:
 	var outcome: Dictionary = await _context.session.go_back_to_before(int(params.get("activity_id", -1)))
 	if outcome.is_empty():
 		return WingmanError.new("NO_CHECKPOINT", "That step has no checkpoint.", "Only changes made in this editor session can be undone this way.")
+	return _check_went_back(outcome)
+
+
+## Nothing was changed when the state before could not be saved.
+func _check_went_back(outcome: Dictionary) -> Variant:
+	if int(outcome["saved_first"]) == WingmanSession.CheckpointStore.NOT_SAVED:
+		return WingmanError.new("CHECKPOINT_NOT_SAVED", "The project was left as it is: the state now could not be saved as a checkpoint first.", "Check that the disk is not full and that the project folder can be written to.")
 	return outcome
+
+
+## What a step changed, for showing it: the lines of each file and the nodes of each scene.
+func _get_step_changes(params: Dictionary) -> Variant:
+	return {"files": _context.session.get_step_changes(int(params.get("activity_id", -1)))}
+
+
+func _save_checkpoint(params: Dictionary) -> Variant:
+	var checkpoint_name := String(params.get("name", "")).strip_edges()
+	if checkpoint_name.is_empty():
+		return WingmanError.new("EMPTY_NAME", "The checkpoint needs a name.", "Say what works now, for example \"Boss fight works\".")
+	var caller := _get_caller(params)
+	var maker: String = _context.session.get_connection_name(int(caller.get("connection_id", -1)), String(caller.get("ai_client", "AI")))
+	var checkpoint: Dictionary = _context.session.save_checkpoint(checkpoint_name, maker)
+	if checkpoint.is_empty():
+		return WingmanError.new("CHECKPOINT_NOT_SAVED", "The checkpoint could not be written.", "Check that the disk is not full and that the project folder can be written to.")
+	var description := _describe_checkpoint(checkpoint)
+	var missing: PackedStringArray = _context.session.describe_what_checkpoints_miss()
+	if not missing.is_empty():
+		description["notes"] = Array(missing)
+	return description
+
+
+## What the timer in plugin.gd does, for the tests.
+func _auto_save_checkpoint(_params: Dictionary) -> Variant:
+	return {"saved": _context.session.auto_save_checkpoint()}
+
+
+func _list_checkpoints(_params: Dictionary) -> Variant:
+	return {"checkpoints": _context.session.checkpoints.list_saved().map(_describe_checkpoint)}
+
+
+## `changed_files` has the first few files that are different from the checkpoint before it.
+static func _describe_checkpoint(checkpoint: Dictionary) -> Dictionary:
+	return {
+		"id": checkpoint["id"],
+		"kind": checkpoint["kind"],
+		"name": checkpoint["name"],
+		"made_by": checkpoint["made_by"],
+		"time": WingmanSession.format_time(checkpoint["unix_time"]),
+		"changed_files": Array(checkpoint["changed_files"]).slice(0, MAXIMUM_LISTED_FILES),
+		"changed_count": checkpoint["changed_count"],
+	}
+
+
+func _go_back_to_checkpoint(params: Dictionary) -> Variant:
+	var connection_id := int(_get_caller(params).get("connection_id", -1))
+	var outcome: Dictionary = await _context.session.go_back_to_checkpoint(int(params.get("checkpoint_id", -1)), connection_id)
+	return _make_unknown_checkpoint_error() if outcome.is_empty() else _check_went_back(outcome)
+
+
+func _rename_checkpoint(params: Dictionary) -> Variant:
+	var new_name := String(params.get("name", "")).strip_edges()
+	if new_name.is_empty() or not _context.session.checkpoints.rename_saved(int(params.get("checkpoint_id", -1)), new_name):
+		return _make_unknown_checkpoint_error()
+	return {"name": new_name}
+
+
+func _delete_checkpoint(params: Dictionary) -> Variant:
+	if not _context.session.checkpoints.delete_saved(int(params.get("checkpoint_id", -1))):
+		return _make_unknown_checkpoint_error()
+	return {"deleted": true}
+
+
+static func _make_unknown_checkpoint_error() -> WingmanError:
+	return WingmanError.new("UNKNOWN_CHECKPOINT", "There is no checkpoint with this id, or its files are gone.", "list_checkpoints shows the ones there are.")
 
 
 func _post_message_to_other_ais(params: Dictionary) -> Variant:

@@ -36,7 +36,7 @@ func _ping(_params: Dictionary) -> Dictionary:
 	return {"pong": true, "addon_version": _context.addon_version}
 
 
-func _get_editor_state(_params: Dictionary) -> Dictionary:
+func _get_editor_state(_params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
 	var selected_node_paths: Array[String] = []
 	for selected_node in EditorInterface.get_selection().get_selected_nodes():
@@ -104,7 +104,7 @@ func _execute_script(params: Dictionary) -> Variant:
 		return WingmanError.new(
 			"SCRIPT_COMPILE_ERROR",
 			"The code did not compile (%s)." % error_string(compile_result),
-			"Line numbers refer to your code. The code is the body of `func run():` unless you write `func run():` yourself. Use tabs for indentation inside blocks.",
+			"Available without setup: editor, scene_root, undo_redo, tree, node(\"Path\"), output(value). Line numbers refer to your code. The code is the body of `func run():` unless you write `func run():` yourself. Use tabs for indentation inside blocks.",
 			compile_errors
 		)
 
@@ -137,7 +137,7 @@ func _execute_script(params: Dictionary) -> Variant:
 #endregion
 
 
-func _get_logs(params: Dictionary) -> Dictionary:
+func _get_logs(params: Dictionary) -> Variant:
 	if _context.log_capture == null:
 		return {
 			"captured": false,

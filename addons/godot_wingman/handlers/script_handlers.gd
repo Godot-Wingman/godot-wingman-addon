@@ -109,6 +109,14 @@ func _edit_script(params: Dictionary) -> Variant:
 		return write_result
 	var result := {"edited": script_path, "total_lines": new_source_code.count("\n") + 1}
 	result.merge(_check_script(script_path))
+	if bool(params.get("revert_on_error", false)) and result.get("valid", true) == false:
+		var revert_result: Variant = _write_script_source(script_path, source_code)
+		if revert_result is WingmanError:
+			return revert_result
+		# Reload, so Godot no longer holds the broken code.
+		_check_script(script_path)
+		result["total_lines"] = source_code.count("\n") + 1
+		result["reverted"] = true
 	return result
 
 
@@ -116,6 +124,8 @@ func _validate_script(params: Dictionary) -> Variant:
 	var script_path := String(params.get("path", ""))
 	if not FileAccess.file_exists(script_path):
 		return WingmanError.new("FILE_NOT_FOUND", "No file at '%s'." % script_path)
+	if not SCRIPT_EXTENSIONS.has(script_path.get_extension()):
+		return WingmanError.new("NOT_A_SCRIPT", "'%s' is not a script." % script_path, "Pass a .gd or .cs file.")
 	var result := {"path": script_path}
 	result.merge(_check_script(script_path))
 	return result
@@ -130,7 +140,10 @@ func _attach_script(params: Dictionary) -> Variant:
 	if script_path != null and String(script_path) != "":
 		if not ResourceLoader.exists(String(script_path)):
 			return WingmanError.new("FILE_NOT_FOUND", "No script at '%s'." % script_path)
-		new_script = load(String(script_path))
+		var loaded_resource: Resource = load(String(script_path))
+		if not loaded_resource is Script:
+			return WingmanError.new("NOT_A_SCRIPT", "'%s' is not a script." % script_path, "Pass a .gd or .cs file.")
+		new_script = loaded_resource
 		var script_base := new_script.get_instance_base_type()
 		if script_base != "" and not node.is_class(script_base):
 			return WingmanError.new("WRONG_BASE_TYPE", "The script extends %s, but the node is a %s." % [script_base, node.get_class()], "Change the script's extends line or attach it to a matching node.")

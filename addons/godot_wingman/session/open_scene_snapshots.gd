@@ -1,0 +1,109 @@
+@tool
+extends RefCounted
+## The scenes that are open in the editor with changes not saved to disk yet, as the text
+## saving them would write. Most changes of an AI only exist there, so without this a
+## checkpoint would miss them.
+##
+## The text keeps the ids of the file on disk where it can, so that a scene nobody
+## touched gives the same text every time.
+
+const SceneDiff := preload("../utils/scene_diff.gd")
+
+const TEMPORARY_PATH := "res://.godot/godot_wingman/open_scene.tscn"
+
+## Only Godot 4.7 and newer say which scenes are unsaved. On older versions every open scene
+## is compared with its file.
+static var _can_ask_editor := EditorInterface.has_method("get_unsaved_scenes")
+
+
+## Scene path -> its text (PackedByteArray), for the scenes among `wanted_paths`. Scenes that were never saved have no path and
+## are left out; so are binary scenes (.scn).
+static func read_unsaved_scenes(wanted_paths: Array[String]) -> Dictionary:
+	var texts := {}
+	var unsaved_paths := PackedStringArray(EditorInterface.call("get_unsaved_scenes") if _can_ask_editor else [])
+	if _can_ask_editor and unsaved_paths.is_empty():
+		return texts
+	for scene_root in get_open_scene_roots():
+		var scene_path := scene_root.scene_file_path
+		if scene_path.get_extension() != "tscn" or not wanted_paths.has(scene_path):
+			continue
+		if _can_ask_editor and not unsaved_paths.has(scene_path):
+			continue
+		var text := _write_scene_text(scene_root)
+		var saved_text := FileAccess.get_file_as_string(scene_path)
+		if text != "" and (_can_ask_editor or not SceneDiff.compare(saved_text, text).is_empty()):
+			texts[scene_path] = _keep_saved_ids(text, saved_text).to_utf8_buffer()
+	return texts
+
+
+## Open scenes that were never saved, by the name of their root: no checkpoint has them.
+static func get_never_saved_scenes() -> PackedStringArray:
+	var root_names := PackedStringArray()
+	for scene_root in get_open_scene_roots():
+		if scene_root.scene_file_path == "":
+			root_names.append(String(scene_root.name))
+	return root_names
+
+
+## Files with text typed in the Script editor that is not saved yet: no checkpoint has it.
+static func get_unsaved_scripts() -> PackedStringArray:
+	var script_editor := EditorInterface.get_script_editor()
+	if script_editor == null or not script_editor.has_method("get_unsaved_files"):
+		return PackedStringArray()
+	return PackedStringArray(script_editor.call("get_unsaved_files"))
+
+
+static func get_open_scene_roots() -> Array[Node]:
+	var scene_roots: Array[Node] = []
+	if EditorInterface.has_method("get_open_scene_roots"):
+		for scene_root: Variant in EditorInterface.call("get_open_scene_roots"):
+			if is_instance_valid(scene_root):
+				scene_roots.append(scene_root)
+	elif EditorInterface.get_edited_scene_root() != null:
+		scene_roots.append(EditorInterface.get_edited_scene_root())
+	return scene_roots
+
+
+static func _write_scene_text(scene_root: Node) -> String:
+	var packed_scene := PackedScene.new()
+	if packed_scene.pack(scene_root) != OK:
+		return ""
+	if ResourceSaver.save(packed_scene, TEMPORARY_PATH) != OK:
+		return ""
+	var text := FileAccess.get_file_as_string(TEMPORARY_PATH)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(TEMPORARY_PATH))
+	return text
+
+
+## Godot gives the scene no uid (it was written to a temporary path) and new random ids to
+## the files it uses. Put back the uid and the ids from the file on disk; files that are not
+## in there get an id made from their path.
+static func _keep_saved_ids(text: String, saved_text: String) -> String:
+	var header_end := text.find("]")
+	var saved_uid := RegEx.create_from_string("^\\[gd_scene[^\\]]* uid=\"([^\"]+)\"").search(saved_text)
+	if saved_uid != null and not text.left(header_end).contains(" uid=\""):
+		text = text.insert(header_end, " uid=\"%s\"" % saved_uid.get_string(1))
+
+	var saved_ids := {}
+	for external in _find_external_resources(saved_text):
+		saved_ids[external["path"]] = external["id"]
+	for external in _find_external_resources(text):
+		var old_id: String = external["id"]
+		var new_id: String = saved_ids.get(external["path"], "w_" + String(external["path"]).md5_text().left(8))
+		if new_id != old_id:
+			text = text.replace(external["line"], String(external["line"]).replace(" id=\"%s\"" % old_id, " id=\"%s\"" % new_id))
+			text = text.replace("ExtResource(\"%s\")" % old_id, "ExtResource(\"%s\")" % new_id)
+	return text
+
+
+static func _find_external_resources(text: String) -> Array[Dictionary]:
+	var found: Array[Dictionary] = []
+	var path_attribute := RegEx.create_from_string(" path=\"([^\"]+)\"")
+	var id_attribute := RegEx.create_from_string(" id=\"([^\"]+)\"")
+	for line_match in RegEx.create_from_string("(?m)^\\[ext_resource [^\\n]*\\]").search_all(text):
+		var line := line_match.get_string()
+		var path := path_attribute.search(line)
+		var id := id_attribute.search(line)
+		if path != null and id != null:
+			found.append({"line": line, "path": path.get_string(1), "id": id.get_string(1)})
+	return found

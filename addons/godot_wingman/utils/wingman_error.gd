@@ -23,6 +23,15 @@ func _init(error_code: String, error_message: String, error_hint: String = "", e
 	details = error_details
 
 
+## For a handler that ended without an answer, which is what a script error does.
+static func broke_down(method_name: String) -> RefCounted:
+	return new(
+		"HANDLER_FAILED",
+		"'%s' broke down inside Godot, so it is unknown how far it got." % method_name,
+		"Read get_logs with levels [\"script_error\", \"error\"] to see why, and check the values you passed."
+	)
+
+
 func to_dictionary() -> Dictionary:
 	var result := {"code": code, "message": message}
 	if hint != "":

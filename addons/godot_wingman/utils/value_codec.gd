@@ -156,7 +156,7 @@ static func from_json_value(input: Variant, target_type: int, target_class: Stri
 				return _success(input)
 		_:
 			if input is Array and _is_packed_array_type(target_type):
-				return _success(type_convert(input, target_type))
+				return _parse_packed_array(input, target_type)
 
 	return _failure(
 		"Expected a %s but got %s. Tip: any value can be written as a Godot literal string, for example \"Vector2(1, 2)\"."
@@ -216,11 +216,15 @@ static func _parse_vector(input: Variant, target_type: int) -> Dictionary:
 	var components: Array[float] = []
 	if input is Array and input.size() == component_names.size():
 		for component in input:
+			if not _is_number(component):
+				return _failure("%s is not a number in %s." % [JSON.stringify(component), JSON.stringify(input)])
 			components.append(float(component))
 	elif input is Dictionary:
 		for component_name in component_names:
 			if not input.has(component_name):
 				return _failure("Missing '%s' in %s." % [component_name, JSON.stringify(input)])
+			if not _is_number(input[component_name]):
+				return _failure("'%s' is not a number in %s." % [component_name, JSON.stringify(input)])
 			components.append(float(input[component_name]))
 	elif input is float or input is int:
 		for component_name in component_names:
@@ -241,6 +245,68 @@ static func _parse_vector(input: Variant, target_type: int) -> Dictionary:
 			return _success(Vector4(components[0], components[1], components[2], components[3]))
 		_:
 			return _success(Vector4i(int(components[0]), int(components[1]), int(components[2]), int(components[3])))
+
+
+## The type a property really takes. A few classes announce a plain Array but hold a packed one
+## (ConvexPolygonShape3D.points), and would turn a plain list into zeros.
+static func get_real_type(object: Object, property_information: Dictionary) -> int:
+	var announced_type := int(property_information["type"])
+	if announced_type == TYPE_ARRAY:
+		var current_type := typeof(object.get(property_information["name"]))
+		if _is_packed_array_type(current_type):
+			return current_type
+	return announced_type
+
+
+static func _is_number(input: Variant) -> bool:
+	return input is float or input is int or (input is String and input.is_valid_float())
+
+
+## Points and colors as [[x, y], ...], [{"x": 1, "y": 2}, ...] or one flat list of numbers. Godot's
+## own conversion turns everything it cannot read into zeros, so every item is converted here.
+static func _parse_packed_array(input: Array, target_type: int) -> Dictionary:
+	var item_type := TYPE_NIL
+	var numbers_per_item := 1
+	match target_type:
+		TYPE_PACKED_VECTOR2_ARRAY:
+			item_type = TYPE_VECTOR2
+			numbers_per_item = 2
+		TYPE_PACKED_VECTOR3_ARRAY:
+			item_type = TYPE_VECTOR3
+			numbers_per_item = 3
+		TYPE_PACKED_VECTOR4_ARRAY:
+			item_type = TYPE_VECTOR4
+			numbers_per_item = 4
+		TYPE_PACKED_COLOR_ARRAY:
+			item_type = TYPE_COLOR
+		TYPE_PACKED_STRING_ARRAY:
+			item_type = TYPE_STRING
+		TYPE_PACKED_FLOAT32_ARRAY, TYPE_PACKED_FLOAT64_ARRAY:
+			item_type = TYPE_FLOAT
+		_:
+			item_type = TYPE_INT
+	var items := input
+	if numbers_per_item > 1 and not input.is_empty() and input.all(_is_number):
+		if input.size() % numbers_per_item != 0:
+			return _failure("A list of %s needs %d numbers for each point, but this one has %d numbers." % [type_string(item_type), numbers_per_item, input.size()])
+		items = []
+		for first_index in range(0, input.size(), numbers_per_item):
+			items.append(input.slice(first_index, first_index + numbers_per_item))
+	var conversion := parse_items(items, item_type, "", null)
+	if not conversion["ok"]:
+		return conversion
+	return _success(type_convert(conversion["value"], target_type))
+
+
+## Converts every item of a list. Returns {"ok", "value": Array}, or the first error with its position.
+static func parse_items(items: Array, item_type: int, item_class: String, scene_root: Node) -> Dictionary:
+	var converted_items := []
+	for item_index in items.size():
+		var conversion := from_json_value(items[item_index], item_type, item_class, scene_root)
+		if not conversion["ok"]:
+			return _failure("Item %d: %s" % [item_index, conversion["error"]])
+		converted_items.append(conversion["value"])
+	return _success(converted_items)
 
 
 static func _parse_object(input: Variant, target_class: String, scene_root: Node) -> Dictionary:
@@ -325,6 +391,7 @@ static func _failure(error_message: String) -> Dictionary:
 
 ## Creates a new resource from {"type": "StyleBoxFlat", "properties": {"bg_color": "#222"}}.
 ## Property values are converted like any other value, so resources can be nested.
+## The settings may also stand next to "type": {"type": "RectangleShape2D", "size": [32, 48]}.
 static func build_resource(description: Dictionary, target_class: String = "", scene_root: Node = null) -> Dictionary:
 	var resource_type := String(description.get("type", ""))
 	if not ClassDB.class_exists(resource_type) or not ClassDB.is_parent_class(resource_type, "Resource"):
@@ -338,6 +405,10 @@ static func build_resource(description: Dictionary, target_class: String = "", s
 	var properties: Variant = description.get("properties", {})
 	if not properties is Dictionary:
 		return _failure("\"properties\" of a %s must be an object." % resource_type)
+	properties = properties.duplicate()
+	for field_name in description:
+		if not field_name in ["type", "properties"]:
+			properties[field_name] = description[field_name]
 	for property_name in properties:
 		var property_information := {}
 		for property in resource.get_property_list():
@@ -349,7 +420,7 @@ static func build_resource(description: Dictionary, target_class: String = "", s
 		var property_class := String(property_information.get("class_name", ""))
 		if int(property_information["type"]) == TYPE_OBJECT and int(property_information.get("hint", 0)) == PROPERTY_HINT_RESOURCE_TYPE:
 			property_class = String(property_information.get("hint_string", ""))
-		var conversion := from_json_value(properties[property_name], int(property_information["type"]), property_class, scene_root)
+		var conversion := from_json_value(properties[property_name], get_real_type(resource, property_information), property_class, scene_root)
 		if not conversion["ok"]:
 			return _failure("%s.%s: %s" % [resource_type, property_name, conversion["error"]])
 		resource.set(property_name, conversion["value"])

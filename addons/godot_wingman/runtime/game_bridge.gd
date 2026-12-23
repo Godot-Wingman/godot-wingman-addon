@@ -23,7 +23,13 @@ const MAX_CAPTURED_FRAMES := 12
 ## Shown by get_game_properties when no names are given, if the node has them.
 const COMMON_PROPERTY_NAMES := ["position", "global_position", "rotation", "scale", "velocity", "visible", "text", "modulate", "current_animation"]
 
+## Answers of these methods do not say which errors are new: pictures, and the log itself.
+const METHODS_WITHOUT_ERRORS := ["screenshot", "capture_frames", "get_logs"]
+const MAX_NEW_ERRORS := 5
+
 var _log_capture: Object
+## Errors from this log entry on were not told to the AI yet.
+var _first_untold_log_id := 0
 var _handlers_by_method: Dictionary = {}
 var _input_player: InputSequencePlayer
 
@@ -94,10 +100,37 @@ func _run_request(request_id: int, method_name: String, params: Dictionary) -> v
 		result = await _handlers_by_method[method_name].call(params)
 	else:
 		result = WingmanError.new("UNKNOWN_METHOD", "The game bridge does not know '%s'." % method_name)
+	# A script error gives null, like in the editor (bridge/request_dispatcher.gd).
+	if result == null:
+		result = WingmanError.broke_down(method_name)
 	if result is WingmanError:
 		EngineDebugger.send_message("%s:response" % CAPTURE_NAME, [request_id, false, result.to_dictionary()])
 	else:
+		if result is Dictionary and not METHODS_WITHOUT_ERRORS.has(method_name):
+			var new_errors := _take_new_errors()
+			if not new_errors.is_empty() and not result.has("errors_and_warnings"):
+				result["new_errors"] = new_errors
 		EngineDebugger.send_message("%s:response" % CAPTURE_NAME, [request_id, true, result])
+
+
+## The errors since the last answer, one line per place in the code. An error in _process
+## comes back every frame.
+func _take_new_errors() -> Array[String]:
+	var count_by_text := {}
+	if _log_capture != null:
+		for entry in _log_capture.get_entries(_first_untold_log_id, ["error", "script_error", "shader_error"], "", 0):
+			var text := String(entry["message"])
+			if String(entry.get("file", "")) != "":
+				text += " (%s:%d)" % [entry["file"], entry.get("line", 0)]
+			count_by_text[text] = int(count_by_text.get(text, 0)) + 1
+	_first_untold_log_id = _next_log_id()
+	var lines: Array[String] = []
+	for text: String in count_by_text:
+		if lines.size() == MAX_NEW_ERRORS:
+			lines.append("%d more, see get_game_logs" % (count_by_text.size() - MAX_NEW_ERRORS))
+			break
+		lines.append(text if count_by_text[text] == 1 else "%s, %d times" % [text, count_by_text[text]])
+	return lines
 
 
 #region Finding nodes
@@ -134,7 +167,7 @@ func _describe_path(node: Node) -> String:
 
 #region Looking at the game
 
-func _get_state(_params: Dictionary) -> Dictionary:
+func _get_state(_params: Dictionary) -> Variant:
 	var current_scene := get_tree().current_scene
 	return {
 		"current_scene": current_scene.scene_file_path if current_scene != null else null,
@@ -153,29 +186,40 @@ func _get_game_tree(params: Dictionary) -> Variant:
 	if start_node is WingmanError:
 		return start_node
 	var tree_lines: Array[String] = []
-	_append_tree_lines(start_node, 0, int(params.get("max_depth", DEFAULT_TREE_DEPTH)), tree_lines)
+	var node_counts := {"shown": 0, "total": 0}
+	_append_tree_lines(start_node, 0, int(params.get("max_depth", DEFAULT_TREE_DEPTH)), tree_lines, node_counts)
 	var autoload_names: Array[String] = []
 	for root_child in get_tree().root.get_children():
 		if root_child != get_tree().current_scene and root_child != self:
 			autoload_names.append(String(root_child.name))
-	return {"tree": "\n".join(tree_lines), "autoloads": autoload_names}
+	var result := {
+		"tree": "\n".join(tree_lines),
+		"total_nodes": node_counts["total"],
+		"shown_nodes": node_counts["shown"],
+		"truncated": node_counts["shown"] < node_counts["total"],
+		"autoloads": autoload_names,
+	}
+	if result["truncated"]:
+		result["note"] = "Not every node is listed. Pass node_path to see one branch, or raise max_depth."
+	return result
 
 
-func _append_tree_lines(node: Node, depth: int, max_depth: int, tree_lines: Array[String]) -> void:
-	if tree_lines.size() >= MAX_TREE_NODES:
-		return
-	var line := "%s (%s)" % [node.name, node.get_class()]
-	if node is Node2D or node is Node3D:
-		line += " at %s" % var_to_str(node.global_position)
-	if "visible" in node and node.get("visible") == false:
-		line += " hidden"
-	tree_lines.append("  ".repeat(depth) + line)
-	if depth >= max_depth:
-		if node.get_child_count() > 0:
+## Lists nodes up to the depth and size limits, and counts every node, listed or not.
+func _append_tree_lines(node: Node, depth: int, max_depth: int, tree_lines: Array[String], node_counts: Dictionary) -> void:
+	node_counts["total"] += 1
+	var is_listed: bool = depth <= max_depth and node_counts["shown"] < MAX_TREE_NODES
+	if is_listed:
+		node_counts["shown"] += 1
+		var line := "%s (%s)" % [node.name, node.get_class()]
+		if node is Node2D or node is Node3D:
+			line += " at %s" % var_to_str(node.global_position)
+		if "visible" in node and node.get("visible") == false:
+			line += " hidden"
+		tree_lines.append("  ".repeat(depth) + line)
+		if depth == max_depth and node.get_child_count() > 0:
 			tree_lines.append("  ".repeat(depth + 1) + "... %d children" % node.get_child_count())
-		return
 	for child in node.get_children():
-		_append_tree_lines(child, depth + 1, max_depth, tree_lines)
+		_append_tree_lines(child, depth + 1, max_depth, tree_lines, node_counts)
 
 
 func _get_properties(params: Dictionary) -> Variant:
@@ -228,7 +272,7 @@ func _capture_frames(params: Dictionary) -> Variant:
 
 ## Visible buttons, labels and other controls with their text and screen rectangle, so
 ## the AI can find what to click without guessing coordinates.
-func _list_ui_elements(params: Dictionary) -> Dictionary:
+func _list_ui_elements(params: Dictionary) -> Variant:
 	var include_hidden := bool(params.get("include_hidden", false))
 	var elements: Array = []
 	for control in get_tree().root.find_children("*", "Control", true, false):
@@ -256,6 +300,8 @@ func _set_properties(params: Dictionary) -> Variant:
 	var changed := {}
 	var new_values: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
 	for property_path in new_values:
+		if not String(property_path).get_slice(":", 0) in node:
+			return WingmanError.new("INVALID_PROPERTY", "%s has no property '%s'." % [node.name, property_path], "Changed before this one: %s." % (", ".join(changed.keys()) if not changed.is_empty() else "nothing"))
 		var current_value: Variant = node.get_indexed(NodePath(String(property_path)))
 		var value_class: String = current_value.get_class() if current_value is Object else ""
 		var conversion := ValueCodec.from_json_value(new_values[property_path], typeof(current_value), value_class, get_tree().current_scene)
@@ -273,11 +319,47 @@ func _call_method(params: Dictionary) -> Variant:
 	var method_name := String(params.get("method", ""))
 	if not node.has_method(method_name):
 		return WingmanError.new("METHOD_NOT_FOUND", "%s has no method '%s'." % [node.name, method_name])
+	var conversion := _convert_arguments(node, method_name, params.get("arguments", []))
+	if not conversion["ok"]:
+		return WingmanError.new("INVALID_ARGUMENTS", conversion["error"])
+	var first_log_id := _next_log_id()
+	var returned_value: Variant = await node.callv(method_name, conversion["value"])
+	var result := {"result": ValueCodec.to_json_value(returned_value, get_tree().current_scene)}
+	var problems: Array = ScriptSource.split_printed_and_problems(_logs_since(first_log_id))["problems"]
+	if not problems.is_empty():
+		result["errors_and_warnings"] = problems
+	return result
+
+
+## Converts the arguments to the types the method declares. A call with wrong arguments
+## would do nothing and answer null, which looks like it worked.
+func _convert_arguments(node: Node, method_name: String, given_arguments: Array) -> Dictionary:
+	var method: Dictionary = {}
+	for candidate in node.get_method_list():
+		if candidate["name"] == method_name:
+			method = candidate
+			break
+	var parameters: Array = method.get("args", [])
+	var required_count: int = parameters.size() - method.get("default_args", []).size()
+	var takes_any_number: bool = method.is_empty() or int(method.get("flags", 0)) & METHOD_FLAG_VARARG != 0
+	var is_count_wrong := given_arguments.size() < required_count or given_arguments.size() > parameters.size()
+	if is_count_wrong and not takes_any_number:
+		var descriptions := parameters.map(func(parameter: Dictionary) -> String:
+			return "%s: %s" % [parameter["name"], "any" if parameter["type"] == TYPE_NIL else type_string(parameter["type"])])
+		return {"ok": false, "error": "%s(%s) got %d argument(s); it needs %s." % [
+			method_name, ", ".join(descriptions), given_arguments.size(),
+			str(required_count) if required_count == parameters.size() else "%d to %d" % [required_count, parameters.size()],
+		]}
 	var arguments: Array = []
-	for argument in params.get("arguments", []):
-		arguments.append(ValueCodec.from_json_value(argument, TYPE_NIL)["value"])
-	var returned_value: Variant = await node.callv(method_name, arguments)
-	return {"result": ValueCodec.to_json_value(returned_value, get_tree().current_scene)}
+	for argument_index in given_arguments.size():
+		var parameter: Dictionary = parameters[argument_index] if argument_index < parameters.size() else {}
+		var conversion := ValueCodec.from_json_value(
+			given_arguments[argument_index], int(parameter.get("type", TYPE_NIL)), String(parameter.get("class_name", "")), get_tree().current_scene
+		)
+		if not conversion["ok"]:
+			return {"ok": false, "error": "%s: %s" % [parameter["name"], conversion["error"]]}
+		arguments.append(conversion["value"])
+	return {"ok": true, "value": arguments}
 
 
 func _execute_script(params: Dictionary) -> Variant:
@@ -322,7 +404,7 @@ func _execute_script(params: Dictionary) -> Variant:
 func _play_input(params: Dictionary) -> Variant:
 	var outcome: Dictionary = await _input_player.play(params.get("steps", []))
 	if outcome.has("error"):
-		return WingmanError.new("INVALID_INPUT_STEP", String(outcome["error"]), "", outcome.get("performed"))
+		return WingmanError.new(String(outcome.get("code", "INVALID_INPUT_STEP")), String(outcome["error"]), "", outcome.get("performed"))
 	return outcome
 
 
@@ -371,7 +453,7 @@ func node(node_path: String) -> Node:
 	return found if found is Node else null
 
 
-func _wait(params: Dictionary) -> Dictionary:
+func _wait(params: Dictionary) -> Variant:
 	if params.has("frames"):
 		for frame_index in int(params["frames"]):
 			await get_tree().process_frame
@@ -381,7 +463,7 @@ func _wait(params: Dictionary) -> Dictionary:
 	return {"waited_seconds": seconds}
 
 
-func _set_paused(params: Dictionary) -> Dictionary:
+func _set_paused(params: Dictionary) -> Variant:
 	get_tree().paused = bool(params.get("paused", true))
 	return {"paused": get_tree().paused}
 
@@ -389,7 +471,7 @@ func _set_paused(params: Dictionary) -> Dictionary:
 ## Runs the paused game for exactly `count` physics frames, then pauses it again.
 ## physics_frame is emitted just before the nodes' physics processing, so the game is paused
 ## again at the start of the frame after the last one: that last frame is fully processed.
-func _step_frames(params: Dictionary) -> Dictionary:
+func _step_frames(params: Dictionary) -> Variant:
 	var frame_count := maxi(int(params.get("count", 1)), 1)
 	get_tree().paused = false
 	for frame_index in frame_count + 1:
@@ -398,7 +480,7 @@ func _step_frames(params: Dictionary) -> Dictionary:
 	return {"stepped_frames": frame_count, "paused": true}
 
 
-func _set_time_scale(params: Dictionary) -> Dictionary:
+func _set_time_scale(params: Dictionary) -> Variant:
 	Engine.time_scale = clampf(float(params.get("time_scale", 1.0)), 0.0, 100.0)
 	return {"time_scale": Engine.time_scale}
 
@@ -407,7 +489,7 @@ func _set_time_scale(params: Dictionary) -> Dictionary:
 
 #region Diagnostics
 
-func _get_logs(params: Dictionary) -> Dictionary:
+func _get_logs(params: Dictionary) -> Variant:
 	if _log_capture == null:
 		return {"captured": false, "entries": [], "note": "Log capture needs Godot 4.5 or newer."}
 	var levels: Array = params.get("levels", []) if params.get("levels") is Array else []
@@ -418,7 +500,7 @@ func _get_logs(params: Dictionary) -> Dictionary:
 	}
 
 
-func _get_performance(_params: Dictionary) -> Dictionary:
+func _get_performance(_params: Dictionary) -> Variant:
 	return {
 		"fps": Performance.get_monitor(Performance.TIME_FPS),
 		"frame_time_ms": snappedf(Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0, 0.01),

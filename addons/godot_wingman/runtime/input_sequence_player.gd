@@ -46,9 +46,11 @@ func play(steps: Array) -> Dictionary:
 			await _release_all(held_inputs)
 			return {"error": "Step %d is not an object." % step_index, "performed": performed_steps}
 		var outcome: Variant = await _play_step(step)
-		if outcome is String and outcome.begins_with("ERROR:"):
+		if outcome is String and (outcome.begins_with("ERROR:") or outcome.begins_with("TIMEOUT:")):
 			var released_text := await _release_all(held_inputs)
-			return {"error": "Step %d: %s%s" % [step_index, outcome.trim_prefix("ERROR: "), released_text], "performed": performed_steps}
+			var code := "WAIT_TIMED_OUT" if outcome.begins_with("TIMEOUT:") else "INVALID_INPUT_STEP"
+			var message: String = outcome.substr(outcome.find(": ") + 2)
+			return {"code": code, "error": "Step %d: %s%s" % [step_index, message, released_text], "performed": performed_steps}
 		if step.has("press"):
 			held_inputs.append(String(step["press"]))
 		elif step.has("release"):
@@ -83,7 +85,7 @@ func _wait_until_condition(condition: String, timeout_seconds: float) -> String:
 		if value:
 			return "waited until %s (%ss)" % [condition, snappedf((Time.get_ticks_msec() - start_milliseconds) / 1000.0, 0.01)]
 		await _tree.physics_frame
-	return "ERROR: '%s' was still false after %ss" % [condition, timeout_seconds]
+	return "TIMEOUT: '%s' was still false after %ss" % [condition, timeout_seconds]
 
 
 func _play_step(step: Dictionary) -> String:
@@ -139,7 +141,7 @@ func _send_input(description: String, pressed: bool, verb: String) -> String:
 	if description.begins_with("action:"):
 		var action_name := description.trim_prefix("action:")
 		if not InputMap.has_action(action_name):
-			return "ERROR: the game has no input action '%s'." % action_name
+			return "ERROR: the game has no input action '%s'. %s" % [action_name, _describe_actions()]
 		var action_event := InputEventAction.new()
 		action_event.action = action_name
 		action_event.pressed = pressed
@@ -162,6 +164,17 @@ func _send_input(description: String, pressed: bool, verb: String) -> String:
 	Input.parse_input_event(event)
 	await _wait_frames(1)
 	return "%s %s" % [verb, description]
+
+
+## The actions the AI can use instead: the game's own, or else Godot's built-in ones.
+func _describe_actions() -> String:
+	var own_actions := PackedStringArray()
+	for action_name in InputMap.get_actions():
+		if not String(action_name).begins_with("ui_"):
+			own_actions.append(String(action_name))
+	if own_actions.is_empty():
+		return "The game defines no actions of its own, only Godot's built-in ones like ui_accept, ui_left and ui_right."
+	return "Its own actions: %s (plus Godot's built-in ui_ actions)." % ", ".join(own_actions)
 
 
 func _click(step: Dictionary) -> String:

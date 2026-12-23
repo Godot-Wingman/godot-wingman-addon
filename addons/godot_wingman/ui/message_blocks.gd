@@ -21,6 +21,9 @@ static func build_text_block(bbcode: String) -> RichTextLabel:
 	text_block.add_theme_font_override("bold_font", PanelStyle.font("bold"))
 	text_block.add_theme_constant_override("line_separation", PanelStyle.scaled(2))
 	text_block.meta_clicked.connect(open_link)
+	# A new control has no width at first. Every letter would get a line of its own then, which
+	# takes over half a second for a long answer, each time more of it arrives.
+	text_block.custom_minimum_size.x = PanelStyle.scaled(100)
 	text_block.text = bbcode
 	return text_block
 

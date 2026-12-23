@@ -44,38 +44,38 @@ func _get_scene_tree(params: Dictionary) -> Variant:
 	var scene_root: Node = _context.get_edited_scene_root()
 	var max_depth := int(params.get("max_depth", DEFAULT_TREE_DEPTH))
 	var tree_lines: Array[String] = []
-	var is_truncated := _append_tree_lines(start_node, scene_root, 0, max_depth, tree_lines)
+	var node_counts := {"shown": 0, "total": 0}
+	_append_tree_lines(start_node, scene_root, 0, max_depth, tree_lines, node_counts)
+	var is_truncated: bool = node_counts["shown"] < node_counts["total"]
 	var result := {
 		"scene": scene_root.scene_file_path,
 		"tree": "\n".join(tree_lines),
-		"node_count": tree_lines.size(),
+		"total_nodes": node_counts["total"],
+		"shown_nodes": node_counts["shown"],
+		"truncated": is_truncated,
 	}
 	if is_truncated:
-		result["note"] = "Output was shortened. Pass node_path to see one branch, or raise max_depth."
+		result["note"] = "Not every node is listed. Pass node_path to see one branch, or raise max_depth."
 	return result
 
 
-## Writes one line per node, indented by depth: "Name (Class) script=... instance=...".
-## Returns true when nodes were left out because of the depth or size limits.
-func _append_tree_lines(node: Node, scene_root: Node, depth: int, max_depth: int, tree_lines: Array[String]) -> bool:
-	if tree_lines.size() >= MAX_TREE_NODES:
-		return true
-	tree_lines.append("  ".repeat(depth) + _describe_node_line(node, scene_root))
+## Writes one line per node, indented by depth: "Name (Class) script=... instance=...",
+## up to the depth and size limits. Counts every node, listed or not.
+func _append_tree_lines(node: Node, scene_root: Node, depth: int, max_depth: int, tree_lines: Array[String], node_counts: Dictionary) -> void:
+	node_counts["total"] += 1
+	var is_listed: bool = depth <= max_depth and node_counts["shown"] < MAX_TREE_NODES
+	if is_listed:
+		node_counts["shown"] += 1
+		tree_lines.append("  ".repeat(depth) + _describe_node_line(node, scene_root))
 
 	var is_instanced_scene := node != scene_root and node.scene_file_path != ""
 	if is_instanced_scene and not scene_root.is_editable_instance(node):
-		return false
+		return
 	var visible_children := node.get_children().filter(func(child: Node) -> bool: return _belongs_to_scene(child, scene_root))
-	if visible_children.is_empty():
-		return false
-	if depth >= max_depth:
+	if is_listed and depth == max_depth and not visible_children.is_empty():
 		tree_lines.append("  ".repeat(depth + 1) + "... %d children not shown" % visible_children.size())
-		return true
-
-	var is_truncated := false
 	for child in visible_children:
-		is_truncated = _append_tree_lines(child, scene_root, depth + 1, max_depth, tree_lines) or is_truncated
-	return is_truncated
+		_append_tree_lines(child, scene_root, depth + 1, max_depth, tree_lines, node_counts)
 
 
 func _describe_node_line(node: Node, scene_root: Node) -> String:
@@ -109,7 +109,20 @@ func _open_scene(params: Dictionary) -> Variant:
 		return WingmanError.new("SCENE_NOT_FOUND", "No scene at '%s'." % scene_path, "Use list_files with filter \"*.tscn\" to find scenes.")
 	EditorInterface.open_scene_from_path(scene_path)
 	await _context.get_scene_tree().process_frame
+	_show_matching_view()
 	return {"opened": scene_path, "root": _describe_root()}
+
+
+## Shows the 2D view for a 2D scene and the 3D view for a 3D one, so the person sees what is being
+## built. Only when the other view is on screen: a person who is in Script or Game stays there.
+func _show_matching_view() -> void:
+	var scene_root: Node = _context.get_edited_scene_root()
+	var is_showing_2d: bool = EditorInterface.get_editor_viewport_2d().get_parent().is_visible_in_tree()
+	var is_showing_3d: bool = EditorInterface.get_editor_viewport_3d(0).get_parent().is_visible_in_tree()
+	if scene_root is CanvasItem and is_showing_3d:
+		EditorInterface.set_main_screen_editor("2D")
+	elif scene_root is Node3D and is_showing_2d:
+		EditorInterface.set_main_screen_editor("3D")
 
 
 func _save_scene(params: Dictionary) -> Variant:
@@ -117,7 +130,17 @@ func _save_scene(params: Dictionary) -> Variant:
 		return WingmanError.new("NO_OPEN_SCENE", "No scene is open.")
 	var new_path := String(params.get("path", ""))
 	if new_path != "":
+		var scene_root: Node = _context.get_edited_scene_root()
+		if not (new_path.ends_with(".tscn") or new_path.ends_with(".scn")):
+			return WingmanError.new("INVALID_PATH", "The scene path must end with .tscn.", "For example \"res://levels/level_1.tscn\".")
+		var is_another_file := new_path != scene_root.scene_file_path and FileAccess.file_exists(new_path)
+		if is_another_file and not bool(params.get("overwrite", false)):
+			return WingmanError.new("ALREADY_EXISTS", "'%s' already exists." % new_path, "Choose another path, or pass overwrite: true.")
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(new_path.get_base_dir()))
 		EditorInterface.save_scene_as(new_path)
+		# save_scene_as reports nothing, so look at what happened.
+		if not FileAccess.file_exists(new_path) or scene_root.scene_file_path != new_path:
+			return WingmanError.new("SAVE_FAILED", "The editor did not save the scene as '%s'." % new_path, "Read get_logs with levels [\"error\"] to see why.")
 		return {"saved_as": new_path}
 	var save_error := EditorInterface.save_scene()
 	if save_error != OK:
@@ -137,6 +160,10 @@ func _create_scene(params: Dictionary) -> Variant:
 	if root_node is WingmanError:
 		return root_node
 	root_node.name = String(params.get("root_name", scene_path.get_file().get_basename().to_pascal_case()))
+	if root_type == "Control":
+		# Like "User Interface" in the Scene dock. Without it the root is 0 x 0 pixels, and everything
+		# that is centered in it ends up in the corner of the screen.
+		root_node.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(scene_path.get_base_dir()))
 	var packed_scene := PackedScene.new()
@@ -149,6 +176,7 @@ func _create_scene(params: Dictionary) -> Variant:
 	EditorInterface.get_resource_filesystem().update_file(scene_path)
 	EditorInterface.open_scene_from_path(scene_path)
 	await _context.get_scene_tree().process_frame
+	_show_matching_view()
 	return {"created": scene_path, "root": _describe_root()}
 
 
@@ -194,11 +222,15 @@ func _add_node(params: Dictionary) -> Variant:
 
 	# Initial properties are set before the node enters the tree, so they need no undo step.
 	var initial_properties: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
+	var anchors_preset := -1
 	for property_path in initial_properties:
 		var conversion := PropertyEditing.convert_for_property(new_node, String(property_path), initial_properties[property_path], scene_root)
 		if not conversion["ok"]:
 			new_node.free()
 			return WingmanError.new("INVALID_PROPERTY", String(conversion["error"]))
+		if PropertyEditing.is_anchors_preset(new_node, String(property_path)):
+			anchors_preset = int(conversion["value"])
+			continue
 		new_node.set_indexed(NodePath(String(property_path)), conversion["value"])
 
 	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()
@@ -207,6 +239,8 @@ func _add_node(params: Dictionary) -> Variant:
 	if params.has("index"):
 		undo_redo.add_do_method(parent, "move_child", new_node, int(params["index"]))
 	undo_redo.add_do_property(new_node, "owner", scene_root)
+	if anchors_preset >= 0:
+		PropertyEditing.add_anchors_preset(undo_redo, new_node, anchors_preset, initial_properties.has("size"))
 	undo_redo.add_do_reference(new_node)
 	undo_redo.add_undo_method(parent, "remove_child", new_node)
 	undo_redo.commit_action()
@@ -418,21 +452,35 @@ func _batch_edit(params: Dictionary) -> Variant:
 		"set_properties": _set_properties_for_batch,
 	}
 	var stop_on_error := bool(params.get("stop_on_error", true))
+	var operations: Array = params.get("operations", [])
 	var results: Array = []
-	for operation in params.get("operations", []):
+	var failed_count := 0
+	for operation in operations:
 		if not operation is Dictionary or not handlers_by_action.has(operation.get("action")):
 			results.append({"error": "Unknown action %s. Use one of: %s." % [JSON.stringify(operation.get("action") if operation is Dictionary else operation), ", ".join(handlers_by_action.keys())]})
+			failed_count += 1
 			if stop_on_error:
 				break
 			continue
 		var result: Variant = await handlers_by_action[operation["action"]].call(operation)
+		if result == null:
+			result = WingmanError.broke_down(String(operation["action"]))
 		if result is WingmanError:
 			results.append({"action": operation["action"], "error": result.to_dictionary()})
+			failed_count += 1
 			if stop_on_error:
 				break
 		else:
 			results.append({"action": operation["action"], "result": result})
-	return {"results": results, "completed": results.filter(func(entry: Dictionary) -> bool: return not entry.has("error")).size()}
+	var summary := {
+		"completed": results.size() - failed_count,
+		"failed": failed_count,
+		"skipped": operations.size() - results.size(),
+		"results": results,
+	}
+	if failed_count > 0:
+		summary["note"] = "Not everything ran. The completed operations stay in the scene (Ctrl+Z undoes them one by one)."
+	return summary
 
 
 func _set_properties_for_batch(params: Dictionary) -> Variant:

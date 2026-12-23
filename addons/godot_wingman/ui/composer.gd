@@ -1,8 +1,8 @@
 @tool
 extends VBoxContainer
-## The message field both chats of the panel write in: what goes above it (the selects),
-## the attachments and the text in one box, and under it the attach button, a place for a
-## status line, and Send (Stop while an answer is being written).
+## The message field both chats of the panel write in, one rounded box: the attachments, the
+## text, and under it the attach button, a place for selects (what the AI may do) and Send, an
+## arrow (Stop while an answer is being written).
 ##
 ## Attachments: project files and folders, selected nodes, a screenshot of the editor, files
 ## from this computer. Files and nodes can be dragged in from the FileSystem and Scene docks.
@@ -23,10 +23,8 @@ const MENU_COMPUTER_FILE := 3
 const MINIMUM_LINES := 1
 const MAXIMUM_LINES := 8
 
-## Selects that belong to the next message go here.
-var top_row: HBoxContainer
 ## Between the attach button and Send.
-var status_row: HFlowContainer
+var tool_row: HBoxContainer
 var text_edit: TextEdit
 var attachments: Array[Dictionary] = []
 
@@ -38,17 +36,12 @@ var _is_busy := false
 
 
 func _init() -> void:
-	add_theme_constant_override("separation", PanelStyle.scaled(4))
-	top_row = HBoxContainer.new()
-	top_row.add_theme_constant_override("separation", PanelStyle.scaled(4))
-	add_child(top_row)
-
 	var box := PanelContainer.new()
-	var box_style := PanelStyle.make_box(_field_color(), 6, 6)
+	var box_style := PanelStyle.make_box(Color(PanelStyle.color("font_color"), 0.07), 12, 8)
 	box_style.set_border_width_all(int(maxf(1.0, EditorInterface.get_editor_scale())))
-	box_style.border_color = Color(PanelStyle.color("font_color"), 0.12)
+	box_style.border_color = Color(PanelStyle.color("font_color"), 0.0)
 	var focused_box_style := box_style.duplicate()
-	focused_box_style.border_color = PanelStyle.color("accent_color")
+	focused_box_style.border_color = Color(PanelStyle.color("font_color"), 0.25)
 	box.add_theme_stylebox_override("panel", box_style)
 	add_child(box)
 	var box_column := VBoxContainer.new()
@@ -88,17 +81,15 @@ func _init() -> void:
 	add_menu.id_pressed.connect(_on_add_menu_pressed)
 	toolbar.add_child(add_button)
 
-	# Wraps: in a narrow dock a button here goes under the text beside it.
-	status_row = HFlowContainer.new()
-	status_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	toolbar.add_child(status_row)
+	tool_row = HBoxContainer.new()
+	tool_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	toolbar.add_child(tool_row)
 
 	_send_button = Button.new()
-	_send_button.text = "Send"
-	_send_button.icon = PanelStyle.icon("ArrowRight")
-	_send_button.icon_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_send_button.icon = PanelStyle.icon("ArrowUp")
+	_send_button.tooltip_text = "Send (Enter)"
 	_send_button.pressed.connect(_submit)
-	PanelStyle.make_primary(_send_button)
+	PanelStyle.make_round_light(_send_button)
 	toolbar.add_child(_send_button)
 	_stop_button = Button.new()
 	_stop_button.text = "Stop"
@@ -256,7 +247,3 @@ func _drop(_position: Vector2, data: Variant) -> void:
 		return
 	for path: String in drag_data.get("files", []):
 		_attach_path(path)
-
-
-func _field_color() -> Color:
-	return PanelStyle.color("dark_color_2") if PanelStyle.is_dark_theme() else PanelStyle.color("base_color").lightened(0.6)

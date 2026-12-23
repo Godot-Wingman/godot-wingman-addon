@@ -13,11 +13,14 @@ signal game_ready
 
 const CAPTURE_NAME := "godot_wingman"
 
+## The running game was started by an AI (run_game), not by the person.
+var is_started_by_ai := false
+
 var _scene_tree: SceneTree
 var _active_session_id := -1
 var _is_game_ready := false
 var _next_request_id := 1
-## Request id -> [succeeded: bool, payload]
+## Request id -> [succeeded: bool, payload], or null while the answer is awaited.
 var _answers_by_request_id: Dictionary = {}
 
 
@@ -38,10 +41,14 @@ func _capture(message: String, data: Array, session_id: int) -> bool:
 		"%s:ready" % CAPTURE_NAME:
 			_active_session_id = session_id
 			_is_game_ready = true
+			if is_started_by_ai:
+				_keep_running_after_errors(session_id)
 			game_ready.emit()
 			return true
 		"%s:response" % CAPTURE_NAME:
-			_answers_by_request_id[int(data[0])] = [bool(data[1]), data[2]]
+			# An answer that comes after its request gave up is not wanted anymore.
+			if _answers_by_request_id.has(int(data[0])):
+				_answers_by_request_id[int(data[0])] = [bool(data[1]), data[2]]
 			return true
 	return false
 
@@ -49,6 +56,26 @@ func _capture(message: String, data: Array, session_id: int) -> bool:
 func _setup_session(session_id: int) -> void:
 	var session := get_session(session_id)
 	session.stopped.connect(_on_session_stopped.bind(session_id))
+	session.breaked.connect(_on_session_breaked.bind(session_id))
+
+
+## Godot freezes a game at every script error until somebody presses Continue. In a game an
+## AI plays nobody does, and every tool would wait in vain. The errors are in the game's log
+## and are added to the answers (runtime/game_bridge.gd).
+func _keep_running_after_errors(session_id: int) -> void:
+	get_session(session_id).send_message("set_ignore_error_breaks", [true])
+
+
+func _on_session_breaked(can_debug: bool, session_id: int) -> void:
+	# An error cannot be debugged further. A breakpoint can: the person set it on purpose.
+	if is_started_by_ai and not can_debug:
+		_keep_running_after_errors(session_id)
+		get_session(session_id).send_message("continue", [])
+
+
+func _is_waiting_in_debugger() -> bool:
+	var session := get_session(_active_session_id)
+	return session != null and session.is_breaked() and (session.is_debuggable() or not is_started_by_ai)
 
 
 func _on_session_stopped(session_id: int) -> void:
@@ -56,6 +83,7 @@ func _on_session_stopped(session_id: int) -> void:
 		return
 	_is_game_ready = false
 	_active_session_id = -1
+	is_started_by_ai = false
 	_answers_by_request_id.clear()
 	game_stopped.emit()
 
@@ -75,13 +103,22 @@ func request(method_name: String, params: Dictionary, timeout_seconds: float) ->
 		return _failure("GAME_NOT_RUNNING", "The game is not running (or was not started from this editor).", "Start it with run_game.")
 	var request_id := _next_request_id
 	_next_request_id += 1
+	_answers_by_request_id[request_id] = null
 	get_session(_active_session_id).send_message("%s:request" % CAPTURE_NAME, [request_id, method_name, params])
 
 	var deadline_milliseconds := Time.get_ticks_msec() + int(timeout_seconds * 1000.0)
-	while not _answers_by_request_id.has(request_id):
+	while _answers_by_request_id.get(request_id) == null:
 		if not _is_game_ready:
 			return _failure("GAME_STOPPED", "The game stopped before answering.", "It may have crashed or quit: read the game logs, or run it again.")
+		if _is_waiting_in_debugger():
+			_answers_by_request_id.erase(request_id)
+			return _failure(
+				"GAME_PAUSED_BY_DEBUGGER",
+				"Godot's debugger holds the game at a script error or a breakpoint, so it cannot answer.",
+				"Ask the person to look at the Debugger panel and press Continue, or start the game again with run_game (restart: true): then it goes on after script errors."
+			)
 		if Time.get_ticks_msec() > deadline_milliseconds:
+			_answers_by_request_id.erase(request_id)
 			return _failure("GAME_TIMEOUT", "The game did not answer '%s' within %d seconds." % [method_name, int(timeout_seconds)], "The game may be frozen in a loop, or a breakpoint stopped it.")
 		await _scene_tree.process_frame
 

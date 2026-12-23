@@ -46,9 +46,12 @@ func find_node_in_edited_scene(node_path: String) -> Variant:
 	var scene_root := get_edited_scene_root()
 	if scene_root == null:
 		return WingmanError.new("NO_OPEN_SCENE", "No scene is open in the editor.", "Open a scene first.")
-	if node_path == "" or node_path == "." or node_path == scene_root.name:
+	if node_path == "" or node_path == ".":
 		return scene_root
 	var found_node := scene_root.get_node_or_null(NodePath(node_path.trim_prefix("./")))
+	# The root by its name, unless a child has that name too.
+	if found_node == null and node_path == scene_root.name:
+		return scene_root
 	if found_node == null:
 		var similar_paths := NodeSearch.find_similar_node_paths(scene_root, node_path)
 		var hint := "Paths are relative to the scene root, for example \"Player/Sprite2D\". Use get_scene_tree to see the paths."

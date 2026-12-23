@@ -261,6 +261,10 @@ func _build_node(description: Variant, scene_root: Node, created_nodes: Array[No
 		if not conversion["ok"]:
 			node.free()
 			return WingmanError.new("INVALID_PROPERTY", "%s (%s): %s" % [location, node.name, conversion["error"]])
+		if PropertyEditing.is_anchors_preset(node, String(property_path)):
+			var resize_mode := Control.PRESET_MODE_KEEP_SIZE if property_values.has("size") else Control.PRESET_MODE_MINSIZE
+			presets_to_apply.append([node, int(conversion["value"]), resize_mode, 0])
+			continue
 		node.set_indexed(NodePath(String(property_path)), conversion["value"])
 	created_nodes.append(node)
 

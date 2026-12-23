@@ -39,6 +39,8 @@ const KEY_PROVIDERS := [
 const PROGRAM_MISSING := "missing"
 const PROGRAM_TOO_OLD := "too old"
 const MAXIMUM_ITEMS := 200
+## OpenCode puts the name of the MCP server before the names of its tools.
+const WINGMAN_TOOL_PREFIX := "godot_wingman_"
 
 ## Each {"type": "person" | "ai" | "tool" | "question" | "error", ...}, oldest first.
 var items: Array[Dictionary] = []
@@ -373,12 +375,35 @@ func _add_tool_call(event: Dictionary) -> void:
 	for index in range(items.size() - 1, -1, -1):
 		var item: Dictionary = items[index]
 		if item["type"] == "tool" and item["call_id"] == call_id:
+			var item_before := item.duplicate()
 			item["status"] = status
 			if detail != "":
 				item["detail"] = detail
-			item_changed.emit(index)
+			# OpenCode may report the end of a call more than once.
+			if status != "started" and tool_input is Dictionary and int(item.get("activity_id", -1)) == -1:
+				item["activity_id"] = _find_activity_id(item["tool"], tool_input)
+			if item != item_before:
+				item_changed.emit(index)
 			return
 	_add_item({"type": "tool", "call_id": call_id, "tool": String(event.get("toolName", "")), "status": status, "detail": detail})
+
+
+## The step in the session's activity list that belongs to a tool call of OpenCode, so the
+## panel can show what it changed. OpenCode's own tools have none (-1). The MCP server may
+## have added default values, so only the values OpenCode sent have to be the same.
+func _find_activity_id(tool_name: String, tool_input: Dictionary) -> int:
+	var short_name := tool_name.trim_prefix(WINGMAN_TOOL_PREFIX)
+	var sent_input: Dictionary = JSON.parse_string(JSON.stringify(tool_input))
+	for entry_index in range(_session.activity.size() - 1, -1, -1):
+		var entry: Dictionary = _session.activity[entry_index]
+		if entry["tool"] != short_name or not _session.is_wingman_ai(int(entry["connection_id"])):
+			continue
+		if items.any(func(item: Dictionary) -> bool: return item.get("activity_id", -1) == entry["id"]):
+			continue
+		var entry_input: Variant = JSON.parse_string(entry["input"])
+		if entry_input is Dictionary and sent_input.keys().all(func(key: String) -> bool: return entry_input.get(key) == sent_input[key]):
+			return entry["id"]
+	return -1
 
 
 ## The one value of a tool's input that says what it was about.
@@ -456,7 +481,12 @@ func _save() -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(DATA_PATH.get_base_dir()))
 	var file := FileAccess.open(DATA_PATH, FileAccess.WRITE)
 	if file != null:
-		file.store_string(JSON.stringify({"is_started": is_started, "model": model, "session_id": _open_code_session_id, "items": items}, "\t"))
+		# Steps are numbered from 1 in every editor session: a kept number would be another step.
+		var kept_items := items.map(func(item: Dictionary) -> Dictionary:
+			var kept_item := item.duplicate()
+			kept_item.erase("activity_id")
+			return kept_item)
+		file.store_string(JSON.stringify({"is_started": is_started, "model": model, "session_id": _open_code_session_id, "items": kept_items}, "\t"))
 
 
 func _load() -> void:

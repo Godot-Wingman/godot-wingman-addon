@@ -8,6 +8,8 @@ extends RefCounted
 ## Deleting moves files to the operating system's trash, so they can be restored.
 
 const WingmanError := preload("../utils/wingman_error.gd")
+const ProjectPath := preload("../utils/project_path.gd")
+const OpenSceneSnapshots := preload("../session/open_scene_snapshots.gd")
 
 const DEFAULT_LIST_LIMIT := 500
 const DEFAULT_SEARCH_LIMIT := 100
@@ -17,6 +19,9 @@ const COMPANION_SUFFIXES := [".uid", ".import"]
 
 const MAXIMUM_SCAN_WAIT_SECONDS := 20.0
 const SCAN_POLL_SECONDS := 0.1
+const MAXIMUM_SCANS := 3
+## For files Godot can import, which do get a type: now and then it needs a few more scans.
+const MAXIMUM_SCANS_FOR_RESOURCES := 15
 
 var _context: RefCounted
 
@@ -48,18 +53,18 @@ func _list_files(params: Dictionary) -> Variant:
 		return WingmanError.new("FOLDER_NOT_FOUND", "No folder '%s' in the project." % folder_path)
 	var name_filter := String(params.get("filter", "*"))
 	var limit := int(params.get("limit", DEFAULT_LIST_LIMIT))
+	var offset := int(params.get("offset", 0))
 	var entries: Array[String] = []
-	_collect_files(folder, bool(params.get("recursive", true)), name_filter, limit, entries)
-	var result := {"path": folder_path, "files": entries}
-	if entries.size() >= limit:
-		result["note"] = "Stopped at %d entries. Use a narrower path or filter." % limit
+	_collect_files(folder, bool(params.get("recursive", true)), name_filter, entries)
+	var result := {"path": folder_path, "files": entries.slice(offset, offset + limit), "total": entries.size()}
+	if entries.size() > offset + limit:
+		result["next_offset"] = offset + limit
+		result["note"] = "More entries follow: call again with offset %d, or use a narrower path or filter." % (offset + limit)
 	return result
 
 
-func _collect_files(folder: EditorFileSystemDirectory, recursive: bool, name_filter: String, limit: int, entries: Array[String]) -> void:
+func _collect_files(folder: EditorFileSystemDirectory, recursive: bool, name_filter: String, entries: Array[String]) -> void:
 	for file_index in folder.get_file_count():
-		if entries.size() >= limit:
-			return
 		var file_name := folder.get_file(file_index)
 		if file_name.matchn(name_filter):
 			entries.append("%s (%s)" % [folder.get_file_path(file_index), folder.get_file_type(file_index)])
@@ -71,7 +76,7 @@ func _collect_files(folder: EditorFileSystemDirectory, recursive: bool, name_fil
 		var subfolder := folder.get_subdir(subfolder_index)
 		if subfolder.get_name() == ".godot":
 			continue
-		_collect_files(subfolder, recursive, name_filter, limit, entries)
+		_collect_files(subfolder, recursive, name_filter, entries)
 
 
 func _read_file(params: Dictionary) -> Variant:
@@ -89,6 +94,11 @@ func _write_file(params: Dictionary) -> Variant:
 		return WingmanError.new("INVALID_PATH", "Paths must start with res://.")
 	if file_path.get_extension() in ["gd", "cs"]:
 		return WingmanError.new("USE_SCRIPT_TOOLS", "Use create_script or edit_script for scripts; they also check for errors.")
+	if ProjectPath.is_protected(file_path, _context.addon_directory):
+		return WingmanError.new("PROTECTED", "'%s' cannot be written with this tool." % file_path, "For project settings use set_project_settings.")
+	var unsaved_scenes: PackedStringArray = _context.call_editor_interface("get_unsaved_scenes", [], PackedStringArray())
+	if unsaved_scenes.has(file_path):
+		return WingmanError.new("UNSAVED_CHANGES", "'%s' is open with unsaved changes." % file_path, "Save it with save_scene or close it first, or change it with the scene tools.")
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(file_path.get_base_dir()))
 	var file := FileAccess.open(file_path, FileAccess.WRITE)
 	if file == null:
@@ -152,8 +162,17 @@ func _move_file(params: Dictionary) -> Variant:
 		return WingmanError.new("FILE_NOT_FOUND", "Nothing at '%s'." % old_path)
 	if FileAccess.file_exists(new_path) or DirAccess.dir_exists_absolute(new_path):
 		return WingmanError.new("ALREADY_EXISTS", "'%s' already exists." % new_path)
-	if not new_path.begins_with("res://"):
-		return WingmanError.new("INVALID_PATH", "The new path must start with res://.")
+	if not old_path.begins_with("res://") or not new_path.begins_with("res://"):
+		return WingmanError.new("INVALID_PATH", "Both paths must start with res://.")
+	if ProjectPath.holds_protected(old_path, _context.addon_directory) or ProjectPath.is_protected(new_path, _context.addon_directory):
+		return WingmanError.new("PROTECTED", "The project file, the addon and Godot's own folder cannot be moved or replaced.")
+
+	var is_folder := DirAccess.dir_exists_absolute(old_path)
+	var unsaved_scene := _find_unsaved_scene_using(old_path, is_folder)
+	if unsaved_scene != "":
+		return WingmanError.new("UNSAVED_CHANGES", "The open scene '%s' uses '%s' and has unsaved changes." % [unsaved_scene, old_path], "Save it with save_scene (or close it) first.")
+	# Taken before the move: afterwards nothing can be loaded from the old path.
+	var loaded_resources := _get_loaded_resources(old_path)
 
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(new_path.get_base_dir()))
 	var move_error := DirAccess.rename_absolute(old_path, new_path)
@@ -163,32 +182,97 @@ func _move_file(params: Dictionary) -> Variant:
 		if FileAccess.file_exists(old_path + companion_suffix):
 			DirAccess.rename_absolute(old_path + companion_suffix, new_path + companion_suffix)
 
-	var updated_files := _replace_references(old_path, new_path)
-	EditorInterface.get_resource_filesystem().scan()
+	# What the editor has in memory must know the new path too, or the next save would write
+	# the old one again (or, for an open scene, the old file).
+	for loaded_path: String in loaded_resources:
+		loaded_resources[loaded_path].take_over_path(new_path + loaded_path.trim_prefix(old_path))
+	for scene_root in OpenSceneSnapshots.get_open_scene_roots():
+		if scene_root.scene_file_path == old_path or scene_root.scene_file_path.begins_with(old_path + "/"):
+			scene_root.scene_file_path = new_path + scene_root.scene_file_path.trim_prefix(old_path)
+
+	var project_file_before := FileAccess.get_file_as_string("res://project.godot")
+	var updated_files := _replace_references(old_path, new_path, is_folder)
+	if updated_files.has("res://project.godot"):
+		_context.session.apply_changed_project_settings(project_file_before, FileAccess.get_file_as_string("res://project.godot"))
+	await _context.session.refresh_editor_after_file_changes(updated_files.filter(func(file_path: String) -> bool:
+		return file_path.get_extension() != "import" and file_path != "res://project.godot"))
 	return {"moved": old_path, "to": new_path, "references_updated_in": updated_files}
 
 
+## An open scene with changes that are not on disk yet, that is the moved file or uses it.
+func _find_unsaved_scene_using(path: String, is_folder: bool) -> String:
+	var open_scenes: Array[String] = []
+	open_scenes.assign(EditorInterface.get_open_scenes())
+	var unsaved_texts := OpenSceneSnapshots.read_unsaved_scenes(open_scenes)
+	var reference := _reference_pattern(path, is_folder)
+	for scene_path: String in unsaved_texts:
+		if scene_path == path or scene_path.begins_with(path + "/"):
+			return scene_path
+		if reference.search(unsaved_texts[scene_path].get_string_from_utf8()) != null:
+			return scene_path
+	return ""
+
+
+## Path -> resource, for the file (or every file in the folder) that Godot has in memory.
+func _get_loaded_resources(path: String) -> Dictionary:
+	var loaded_resources := {}
+	var file_paths: Array[String] = [path]
+	if DirAccess.dir_exists_absolute(path):
+		file_paths.clear()
+		var folders: Array[String] = [path]
+		while not folders.is_empty():
+			var folder: String = folders.pop_back()
+			for file_name in DirAccess.get_files_at(folder):
+				file_paths.append(folder.path_join(file_name))
+			for subfolder_name in DirAccess.get_directories_at(folder):
+				folders.append(folder.path_join(subfolder_name))
+	for file_path in file_paths:
+		if ResourceLoader.has_cached(file_path):
+			loaded_resources[file_path] = load(file_path)
+	return loaded_resources
+
+
 ## Replaces "res://old" with "res://new" in every text file that mentions it.
-func _replace_references(old_path: String, new_path: String) -> Array[String]:
+func _replace_references(old_path: String, new_path: String, is_folder: bool) -> Array[String]:
 	var updated_files: Array[String] = []
+	var reference := _reference_pattern(old_path, is_folder)
 	for file_path in _list_text_files("res://", "*"):
 		var content := FileAccess.get_file_as_string(file_path)
-		if not content.contains(old_path):
+		var references := reference.search_all(content)
+		if references.is_empty():
 			continue
+		var new_content := ""
+		var copied_up_to := 0
+		for found in references:
+			new_content += content.substr(copied_up_to, found.get_start() - copied_up_to) + new_path
+			copied_up_to = found.get_end()
 		var file := FileAccess.open(file_path, FileAccess.WRITE)
 		if file == null:
 			continue
-		file.store_string(content.replace(old_path, new_path))
+		file.store_string(new_content + content.substr(copied_up_to))
 		file.close()
 		updated_files.append(file_path)
 	return updated_files
+
+
+## Matches references to a file or folder, but not to another one whose name only starts
+## the same: moving "res://zone" must leave "res://zone_old" alone.
+func _reference_pattern(path: String, is_folder: bool) -> RegEx:
+	var escaped_path := path
+	for special_character in ["\\", ".", "^", "$", "|", "?", "*", "+", "(", ")", "[", "]", "{", "}"]:
+		escaped_path = escaped_path.replace(special_character, "\\" + special_character)
+	# A folder name is followed by "/", or by what closes a path in text. A file name ends
+	# where no name character or further extension follows, so "[img]res://a.png[/img]"
+	# counts and "res://a.png.bak" does not.
+	var ending := "(?=/|[\"'`\\\\\\[\\]<>]|::|\\r|\\n|$)" if is_folder else "(?![\\w~-]|\\.\\w)"
+	return RegEx.create_from_string(escaped_path + ending)
 
 
 func _delete_file(params: Dictionary) -> Variant:
 	var file_path := String(params.get("path", ""))
 	if not FileAccess.file_exists(file_path) and not DirAccess.dir_exists_absolute(file_path):
 		return WingmanError.new("FILE_NOT_FOUND", "Nothing at '%s'." % file_path)
-	if file_path in ["res://", "res://project.godot"] or file_path.begins_with(_context.addon_directory):
+	if ProjectPath.holds_protected(file_path, _context.addon_directory):
 		return WingmanError.new("PROTECTED", "'%s' cannot be deleted with this tool." % file_path)
 
 	var users := _find_files_referencing(file_path)
@@ -207,8 +291,9 @@ func _delete_file(params: Dictionary) -> Variant:
 
 func _find_files_referencing(file_path: String) -> Array[String]:
 	var users: Array[String] = []
+	var reference := _reference_pattern(file_path, DirAccess.dir_exists_absolute(file_path))
 	for candidate_path in _list_text_files("res://", "*"):
-		if candidate_path != file_path and FileAccess.get_file_as_string(candidate_path).contains(file_path):
+		if candidate_path != file_path and reference.search(FileAccess.get_file_as_string(candidate_path)) != null:
 			users.append(candidate_path)
 	return users
 
@@ -274,10 +359,19 @@ func _make_files_known(file_paths: PackedStringArray) -> PackedStringArray:
 	if unknown_files.is_empty():
 		return unknown_files
 	var scene_tree: SceneTree = _context.get_scene_tree()
-	file_system.scan()
+	# A scan already running (move_file starts one) may be past the new files, and scan()
+	# does nothing during it, so ask again once it ends. Some kinds of file never get a
+	# type: after a few scans they are not worth waiting for.
 	var waited_seconds := 0.0
-	await scene_tree.process_frame
-	while (file_system.is_scanning() or file_system.get_file_type(unknown_files[0]) == "") and waited_seconds < MAXIMUM_SCAN_WAIT_SECONDS:
+	var scan_count := 0
+	var is_resource := ResourceLoader.get_recognized_extensions_for_type("Resource").has(unknown_files[0].get_extension().to_lower())
+	var maximum_scans := MAXIMUM_SCANS_FOR_RESOURCES if is_resource else MAXIMUM_SCANS
+	while waited_seconds < MAXIMUM_SCAN_WAIT_SECONDS:
+		if not file_system.is_scanning():
+			if file_system.get_file_type(unknown_files[0]) != "" or scan_count == maximum_scans:
+				break
+			file_system.scan()
+			scan_count += 1
 		await scene_tree.create_timer(SCAN_POLL_SECONDS).timeout
 		waited_seconds += SCAN_POLL_SECONDS
 	return unknown_files

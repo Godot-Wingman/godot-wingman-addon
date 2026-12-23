@@ -63,13 +63,18 @@ func _init(dispatcher: RefCounted, token: String, editor_information: Dictionary
 	_editor_information = editor_information
 
 
-## Tries ports from FIRST_PORT to LAST_PORT and keeps the first free one.
+## Tries ports from FIRST_PORT to LAST_PORT and keeps the first free one. Windows can reserve
+## that whole range for itself (Hyper-V, WSL), so the last try is any port the system gives.
+## The MCP server reads the port from the registry file, so every port works.
 func start_listening() -> Error:
 	for candidate_port in range(FIRST_PORT, LAST_PORT + 1):
 		if _tcp_server.listen(candidate_port, "127.0.0.1") == OK:
 			port = candidate_port
 			return OK
-	return ERR_CANT_CREATE
+	var error := _tcp_server.listen(0, "127.0.0.1")
+	if error == OK:
+		port = _tcp_server.get_local_port()
+	return error
 
 
 ## One entry per connected MCP server: {ai_client, server_version, permission_mode}.

@@ -2,26 +2,27 @@
 extends VBoxContainer
 ## The conversation of the My apps tab: the person talks to their connected AI apps.
 ##
-## Who the conversation is with (every AI app or one of them) is chosen by the chips above
-## this view in the panel (ui/wingman_dock.gd). Here: the conversation as message
-## bubbles, the person's on the right, with who wrote to whom, when, and whether the AI
-## has read it. AI answers are shown as formatted Markdown, code blocks with a Copy
-## button. Bottom: whether the AI gets the message right away (it is listening,
-## wait_for_person_message) or with its next step, then the attachments and the text
-## field.
+## Who the conversation is with (every AI app or one of them) is chosen above this view in the
+## panel (ui/app_picker.gd). Here: the conversation. The person's messages are in a box on the
+## right, and under it when the AI read it. AI answers are plain text over the whole width:
+## formatted Markdown, code blocks with a Copy button. Between them, every change the AI made as
+## one line that opens the old and the new code (change_row.gd). Bottom: what to do when an AI
+## does not read a message by itself (it only does while it is listening,
+## wait_for_person_message), then the message field with what the AI may do.
 ##
 ## Attachments: project files and folders, selected nodes, a screenshot of the editor,
 ## files from this computer. Files and nodes can be dragged in from the FileSystem and
 ## Scene docks.
 
 signal unread_count_changed(unread_count: int)
-## The conversation shown changed, by a click in the strip or because an AI left.
+## The conversation shown changed, by a click in the list or because an AI left.
 signal conversation_changed(conversation_id: int)
 
 const WingmanSession := preload("../session/wingman_session.gd")
 const NoticeBoard := preload("../session/notice_board.gd")
 const MarkdownText := preload("markdown_text.gd")
 const SettingsWindow := preload("settings_window.gd")
+const ChangeRuns := preload("change_runs.gd")
 const Composer := preload("composer.gd")
 const MessageBlocks := preload("message_blocks.gd")
 const PanelStyle := preload("panel_style.gd")
@@ -29,6 +30,8 @@ const PanelStyle := preload("panel_style.gd")
 const LISTEN_REQUEST := "Listen to me in the Godot Wingman chat."
 ## Widest a message bubble gets, before the editor scale.
 const MAXIMUM_BUBBLE_WIDTH := 720.0
+## Of changes that follow each other, only the newest ones are shown until the person asks.
+const CHANGES_BEFORE_FOLDING := 3
 
 var _session: RefCounted
 var _editor_scale: float
@@ -36,8 +39,10 @@ var _theme: Theme
 
 var _thread_scroll: ScrollContainer
 var _thread_list: VBoxContainer
-var _status_label: Label
-var _copy_request_button: Button
+## Why a message may stay unread, and what to do about it.
+var _reading_hint: VBoxContainer
+var _reading_label: Label
+var _copy_request_link: LinkButton
 ## What the app of this conversation may do; hidden for "Everyone".
 var _mode_button: OptionButton
 var _composer: Composer
@@ -47,6 +52,13 @@ var _conversation_id := WingmanSession.EVERYONE
 var _seen_up_to: Dictionary = {}
 ## [bubble, wanted width], so bubbles can be fitted again when the panel is resized.
 var _bubbles: Array = []
+var _change_runs: ChangeRuns
+## Activity ids of the changes of this conversation when it was drawn.
+var _drawn_change_ids: Array = []
+## The conversation changed while nobody saw it.
+var _is_thread_outdated := false
+var _is_rebuild_queued := false
+var _should_scroll_to_bottom := true
 
 
 func _init(session: RefCounted) -> void:
@@ -55,15 +67,19 @@ func _init(session: RefCounted) -> void:
 	_theme = EditorInterface.get_editor_theme()
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	add_theme_constant_override("separation", int(4 * _editor_scale))
+	_change_runs = ChangeRuns.new(session, CHANGES_BEFORE_FOLDING, false, _queue_rebuild)
 	_build_thread()
+	_build_reading_hint()
 	_build_composer()
 	_session.messages_changed.connect(refresh)
 	_session.connections_changed.connect(refresh)
 	_session.listening_changed.connect(_refresh_status)
-	_session.activity_changed.connect(_refresh_status)
+	_session.activity_changed.connect(_on_activity_changed)
 	visibility_changed.connect(func() -> void:
 		if is_visible_in_tree():
 			_mark_conversation_seen()
+			if _is_thread_outdated:
+				_rebuild_thread()
 	)
 	refresh()
 
@@ -71,6 +87,7 @@ func _init(session: RefCounted) -> void:
 ## Opens the conversation with one AI (its connection id) or with every AI.
 func select_conversation(conversation_id: int, take_focus: bool = true) -> void:
 	_conversation_id = conversation_id
+	_should_scroll_to_bottom = true
 	refresh()
 	conversation_changed.emit(conversation_id)
 	if take_focus:
@@ -110,7 +127,7 @@ func _build_thread() -> void:
 	_thread_scroll = ScrollContainer.new()
 	_thread_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_thread_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	_thread_scroll.add_theme_stylebox_override("panel", _make_box(_thread_color(), 4, 10))
+	_thread_scroll.add_theme_stylebox_override("panel", _make_box(Color(0, 0, 0, 0), 0, 4))
 	_thread_scroll.resized.connect(_fit_bubbles)
 	add_child(_thread_scroll)
 	_thread_list = VBoxContainer.new()
@@ -119,45 +136,97 @@ func _build_thread() -> void:
 	_thread_scroll.add_child(_thread_list)
 
 
+func _build_reading_hint() -> void:
+	_reading_hint = VBoxContainer.new()
+	_reading_hint.add_theme_constant_override("separation", 0)
+	add_child(_reading_hint)
+	_reading_label = PanelStyle.make_hint("")
+	_reading_label.add_theme_font_size_override("font_size", PanelStyle.small_font_size())
+	_reading_hint.add_child(_reading_label)
+	_copy_request_link = PanelStyle.make_link("Copy what to tell it", func() -> void:
+		DisplayServer.clipboard_set(LISTEN_REQUEST)
+		_copy_request_link.text = "Copied")
+	_copy_request_link.add_theme_font_size_override("font_size", PanelStyle.small_font_size())
+	_copy_request_link.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_copy_request_link.tooltip_text = "\"%s\"" % LISTEN_REQUEST
+	_reading_hint.add_child(_copy_request_link)
+
+
 func _build_composer() -> void:
 	_composer = Composer.new()
 	_composer.send_pressed.connect(_send)
 	add_child(_composer)
 	_mode_button = SettingsWindow.make_mode_button()
-	_mode_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	PanelStyle.make_text_select(_mode_button)
 	_mode_button.item_selected.connect(func(index: int) -> void: _session.set_connection_mode(_conversation_id, WingmanSession.MODES[index]))
-	_composer.top_row.add_child(_mode_button)
-
-	_status_label = Label.new()
-	_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_status_label.custom_minimum_size.x = 110 * _editor_scale
-	_status_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_status_label.clip_text = true
-	_status_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_status_label.mouse_filter = Control.MOUSE_FILTER_PASS
-	_status_label.add_theme_font_size_override("font_size", _small_font_size())
-	_composer.status_row.add_child(_status_label)
-	_copy_request_button = Button.new()
-	_copy_request_button.text = "Copy request"
-	_copy_request_button.icon = _icon("ActionCopy")
-	_copy_request_button.flat = true
-	_copy_request_button.add_theme_font_size_override("font_size", _small_font_size())
-	_copy_request_button.tooltip_text = "Copies \"%s\" to paste into the AI's own app." % LISTEN_REQUEST
-	_copy_request_button.pressed.connect(func() -> void: DisplayServer.clipboard_set(LISTEN_REQUEST))
-	_composer.status_row.add_child(_copy_request_button)
+	_composer.tool_row.add_child(_mode_button)
 
 
+## Comparing the old and new code of every change takes time, so nothing is drawn while
+## nobody sees it.
 func _rebuild_thread() -> void:
+	_is_rebuild_queued = false
+	_is_thread_outdated = not is_visible_in_tree()
+	if _is_thread_outdated:
+		return
+	# A person who reads further up stays there.
+	var scroll_bar := _thread_scroll.get_v_scroll_bar()
+	var is_at_bottom := scroll_bar.value + scroll_bar.page >= scroll_bar.max_value - 8 * _editor_scale
+	var scroll_position := _thread_scroll.scroll_vertical
+	_change_runs.begin()
 	for child in _thread_list.get_children():
+		_thread_list.remove_child(child)
 		child.queue_free()
 	_bubbles.clear()
+
 	var conversation: Array[Dictionary] = _session.get_conversation(_conversation_id)
-	if conversation.is_empty():
+	var steps := _get_steps()
+	_drawn_change_ids = _get_ids(steps)
+	if conversation.is_empty() and steps.is_empty():
 		_thread_list.add_child(_make_hint(_empty_conversation_text()))
+	var next_step := 0
 	for message in conversation:
+		var steps_before: Array = []
+		while next_step < steps.size() and float(steps[next_step]["unix_time"]) < float(message["unix_time"]):
+			steps_before.append(steps[next_step])
+			next_step += 1
+		_add_change_rows(steps_before)
 		_thread_list.add_child(_build_event_row(message) if message["is_event"] else _build_message_row(message))
+	_add_change_rows(steps.slice(next_step))
+	_change_runs.finish()
 	_fit_bubbles()
-	_scroll_to_bottom.call_deferred()
+	if is_at_bottom or _should_scroll_to_bottom:
+		_scroll_to_bottom.call_deferred()
+	else:
+		_scroll_to.call_deferred(scroll_position)
+	_should_scroll_to_bottom = false
+
+
+## Changes that follow each other without a message between them.
+func _add_change_rows(steps: Array) -> void:
+	if not steps.is_empty():
+		_thread_list.add_child(_change_runs.build(steps.map(func(step: Dictionary) -> Dictionary: return {"key": step["id"], "entry": step})))
+
+
+## The changes of the AI this conversation is with. The chat with everyone has only messages.
+func _get_steps() -> Array:
+	return [] if _conversation_id == WingmanSession.EVERYONE else _session.get_steps_with_changes(_conversation_id)
+
+
+static func _get_ids(steps: Array) -> Array:
+	return steps.map(func(step: Dictionary) -> int: return int(step["id"]))
+
+
+func _on_activity_changed() -> void:
+	_refresh_status()
+	if _get_ids(_get_steps()) != _drawn_change_ids:
+		_queue_rebuild()
+
+
+func _queue_rebuild() -> void:
+	if not _is_rebuild_queued:
+		_is_rebuild_queued = true
+		_rebuild_thread.call_deferred()
 
 
 func _build_event_row(message: Dictionary) -> Control:
@@ -171,64 +240,63 @@ func _build_event_row(message: Dictionary) -> Control:
 
 
 func _build_message_row(message: Dictionary) -> Control:
-	var is_mine := int(message["from_id"]) == NoticeBoard.PERSON
-	var row := HBoxContainer.new()
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var bubble := PanelContainer.new()
-	var bubble_box := _make_box(Color(_color("accent_color"), 0.2) if is_mine else _bubble_color(), 8, 10)
-	bubble_box.content_margin_top = 7 * _editor_scale
-	bubble_box.content_margin_bottom = 7 * _editor_scale
-	bubble.add_theme_stylebox_override("panel", bubble_box)
-	if is_mine:
-		row.add_child(spacer)
-		row.add_child(bubble)
-	else:
-		row.add_child(bubble)
-		row.add_child(spacer)
+	return _build_own_message(message) if int(message["from_id"]) == NoticeBoard.PERSON else _build_ai_message(message)
 
+
+## Text over the whole width, without a box. The AIs write Markdown.
+func _build_ai_message(message: Dictionary) -> Control:
+	var column := VBoxContainer.new()
+	column.add_theme_constant_override("separation", int(4 * _editor_scale))
+	if _conversation_id == WingmanSession.EVERYONE:
+		column.add_child(_build_message_header(message))
+	var colors := {"dim": _dim_text_color(), "code_background": MessageBlocks.code_background_color(), "link": _color("accent_color").lightened(0.2)}
+	for part in MarkdownText.to_parts(String(message["text"]), colors, _theme.get_font_size("main_size", "EditorFonts")):
+		if part["type"] == MarkdownText.PART_CODE:
+			column.add_child(MessageBlocks.build_code_block(String(part["code"]), String(part["language"])))
+		else:
+			column.add_child(MessageBlocks.build_text_block(String(part["bbcode"])))
+	if not Array(message["attachments"]).is_empty():
+		column.add_child(MessageBlocks.build_attachment_list(message["attachments"]))
+	return column
+
+
+## A box on the right, with the text as it was written.
+func _build_own_message(message: Dictionary) -> Control:
+	var rows := VBoxContainer.new()
+	rows.add_theme_constant_override("separation", int(3 * _editor_scale))
+	var bubble := PanelContainer.new()
+	bubble.size_flags_horizontal = Control.SIZE_SHRINK_END
+	bubble.add_theme_stylebox_override("panel", PanelStyle.make_bubble_box())
+	rows.add_child(bubble)
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", int(4 * _editor_scale))
 	bubble.add_child(column)
-	column.add_child(_build_message_header(message))
 
 	var wanted_width := 0.0
 	var font: Font = _theme.get_font("main", "EditorFonts")
 	var font_size := _theme.get_font_size("main_size", "EditorFonts")
 	var text := String(message["text"])
-	# The person's messages are shown as written; the AIs write Markdown.
-	var parts: Array[Dictionary] = []
-	if is_mine:
-		parts.append({"type": MarkdownText.PART_TEXT, "bbcode": _escape_bbcode(text)})
-	else:
-		parts = MarkdownText.to_parts(text, {"dim": _dim_text_color(), "code_background": MessageBlocks.code_background_color(), "link": _color("accent_color").lightened(0.2)}, font_size)
-	for part in parts:
-		if part["type"] == MarkdownText.PART_CODE:
-			column.add_child(MessageBlocks.build_code_block(String(part["code"]), String(part["language"])))
-			wanted_width = INF
-		else:
-			column.add_child(MessageBlocks.build_text_block(String(part["bbcode"])))
-			if String(part["bbcode"]).contains("[table="):
-				wanted_width = INF
-	var plain_text := text if is_mine else MarkdownText.to_plain_text(text)
-	for line in plain_text.split("\n"):
+	column.add_child(MessageBlocks.build_text_block(_escape_bbcode(text)))
+	for line in text.split("\n"):
 		wanted_width = maxf(wanted_width, font.get_string_size(line, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x * 1.08)
 	if not Array(message["attachments"]).is_empty():
 		column.add_child(MessageBlocks.build_attachment_list(message["attachments"]))
 		wanted_width = maxf(wanted_width, 260 * _editor_scale)
-	if is_mine:
-		var read_label := Label.new()
-		read_label.text = _describe_read_state(message)
-		read_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-		read_label.add_theme_color_override("font_color", _dim_text_color())
-		read_label.add_theme_font_size_override("font_size", _small_font_size())
-		column.add_child(read_label)
-	var header_width := font.get_string_size("%s to %s   %s" % [message["sender"], message["receiver"], message["time"]], HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
-	_bubbles.append([bubble, maxf(wanted_width, header_width + 24 * _editor_scale)])
-	return row
+	var read_label := Label.new()
+	read_label.text = _describe_read_state(message)
+	read_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	read_label.add_theme_color_override("font_color", _dim_text_color())
+	read_label.add_theme_font_size_override("font_size", _small_font_size())
+	read_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	read_label.mouse_filter = Control.MOUSE_FILTER_PASS
+	read_label.tooltip_text = "Sent %s" % message["time"]
+	PanelStyle.remove_padding(read_label)
+	rows.add_child(read_label)
+	_bubbles.append([bubble, wanted_width])
+	return rows
 
 
-## "Claude Code to You · 14:02" in the AI's bubble, "You to Claude Code" in the person's.
+## "Claude Code to every AI  14:02" over an AI's text, where more than one AI writes.
 func _build_message_header(message: Dictionary) -> Control:
 	var header := HBoxContainer.new()
 	header.add_theme_constant_override("separation", int(6 * _editor_scale))
@@ -238,7 +306,8 @@ func _build_message_header(message: Dictionary) -> Control:
 	sender_label.add_theme_font_size_override("font_size", _small_font_size())
 	header.add_child(sender_label)
 	var receiver_label := Label.new()
-	receiver_label.text = "to %s" % ("every AI" if int(message["to_id"]) == WingmanSession.EVERYONE else String(message["receiver"]))
+	if int(message["to_id"]) != NoticeBoard.PERSON:
+		receiver_label.text = "to %s" % ("every AI" if int(message["to_id"]) == WingmanSession.EVERYONE else String(message["receiver"]))
 	receiver_label.add_theme_color_override("font_color", _dim_text_color())
 	receiver_label.add_theme_font_size_override("font_size", _small_font_size())
 	receiver_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -248,6 +317,8 @@ func _build_message_header(message: Dictionary) -> Control:
 	time_label.add_theme_color_override("font_color", _dim_text_color())
 	time_label.add_theme_font_size_override("font_size", _small_font_size())
 	header.add_child(time_label)
+	for label: Label in header.get_children():
+		PanelStyle.remove_padding(label)
 	return header
 
 
@@ -261,56 +332,57 @@ func _refresh_status() -> void:
 		var connection: Dictionary = _session.connections[_conversation_id]
 		_mode_button.select(WingmanSession.MODES.find(connection["mode"]))
 		_mode_button.tooltip_text = "What %s may do in this editor.\n\n%s" % [connection["name"], WingmanSession.MODE_TOOLTIP]
-	_copy_request_button.visible = false
-	var status_color := _dim_text_color()
-	var status_text := ""
-	var status_tooltip := ""
+	var ai_name := _get_name(_conversation_id)
+	var hint := ""
+	_copy_request_link.visible = false
+	_composer.text_edit.tooltip_text = "Shift+Enter for a new line."
 	if not has_ai:
-		status_text = "No AI connected. Start your AI app and ask it to use Godot."
+		hint = "No AI is connected. Start your AI app and ask it to use Godot."
 		_composer.text_edit.placeholder_text = ""
 	elif _conversation_id == WingmanSession.EVERYONE:
-		var listening_names := PackedStringArray()
-		for connection_id: int in _session.listening:
-			listening_names.append(_get_name(connection_id))
-		if listening_names.is_empty():
-			status_text = "Each AI reads it with its next step"
-		else:
-			status_text = "Listening: %s. The others read it with their next step" % ", ".join(listening_names)
-			status_color = _color("success_color")
-		_composer.text_edit.placeholder_text = "Write to every AI. Shift+Enter for a new line."
+		_composer.text_edit.placeholder_text = "Message every AI"
 	elif not _session.connections.has(_conversation_id):
-		status_text = "%s has left" % _get_name(_conversation_id)
+		hint = "%s has left. Start it again and ask it to use Godot." % ai_name
+		_composer.text_edit.placeholder_text = ""
 		_composer.set_editable(false)
 	else:
-		var ai_name := _get_name(_conversation_id)
-		_composer.text_edit.placeholder_text = "Write to %s. Shift+Enter for a new line." % ai_name
-		if _session.listening.has(_conversation_id):
-			status_text = "%s is listening" % ai_name
-			status_tooltip = "%s gets your message right away." % ai_name
-			status_color = _color("success_color")
-		elif _is_working(_conversation_id):
-			status_text = "%s reads it after its current step" % ai_name
-		else:
-			status_text = "%s reads it with its next step" % ai_name
-			status_tooltip = "%s reads your message the next time it uses Godot. To talk to it from here, ask it once in its own app: \"%s\"" % [ai_name, LISTEN_REQUEST]
-			_copy_request_button.visible = true
-	_status_label.text = status_text
-	_status_label.tooltip_text = status_tooltip if not status_tooltip.is_empty() else status_text
-	_status_label.add_theme_color_override("font_color", status_color)
+		_composer.text_edit.placeholder_text = "Message %s" % ai_name
+		if _is_message_unread() and _session.get_ai_status(_conversation_id) == WingmanSession.AI_READY:
+			hint = "%s reads this the next time it uses Godot. To talk to it from here, tell it once in its own app to listen." % ai_name
+			_copy_request_link.visible = true
+			_copy_request_link.text = "Copy what to tell it"
+	_reading_label.text = hint
+	_reading_hint.visible = hint != ""
+
+
+## Whether the newest message of the person waits to be read.
+func _is_message_unread() -> bool:
+	var conversation: Array[Dictionary] = _session.get_conversation(_conversation_id)
+	conversation.reverse()
+	for message in conversation:
+		if int(message["from_id"]) == NoticeBoard.PERSON:
+			return message["read_by"].is_empty()
+	return false
 
 
 func _fit_bubbles() -> void:
-	var available_width := _thread_scroll.size.x - 24 * _editor_scale
-	var maximum_width := minf(available_width * 0.8, MAXIMUM_BUBBLE_WIDTH * _editor_scale)
+	var available_width := _thread_scroll.size.x - 12 * _editor_scale
+	var maximum_width := minf(available_width * 0.85, MAXIMUM_BUBBLE_WIDTH * _editor_scale)
 	for bubble_entry: Array in _bubbles:
 		var bubble: PanelContainer = bubble_entry[0]
 		if is_instance_valid(bubble):
-			bubble.custom_minimum_size.x = clampf(float(bubble_entry[1]) + 20 * _editor_scale, 120 * _editor_scale, maxf(maximum_width, 120 * _editor_scale))
+			bubble.custom_minimum_size.x = clampf(float(bubble_entry[1]) + 20 * _editor_scale, 40 * _editor_scale, maxf(maximum_width, 120 * _editor_scale))
 
 
 func _scroll_to_bottom() -> void:
 	await get_tree().process_frame
 	_thread_scroll.scroll_vertical = int(_thread_scroll.get_v_scroll_bar().max_value)
+
+
+## Texts know their height only after they were laid out.
+func _scroll_to(scroll_position: int) -> void:
+	await get_tree().process_frame
+	_thread_scroll.scroll_vertical = scroll_position
 
 
 func _mark_conversation_seen() -> void:
@@ -326,6 +398,7 @@ func _send() -> void:
 	var text := _composer.get_message_text()
 	if text.is_empty():
 		text = "(see the attachments)"
+	_should_scroll_to_bottom = true
 	_session.send_from_person(_conversation_id, text, _composer.attachments.duplicate(true))
 	_composer.clear()
 	_scroll_to_bottom.call_deferred()
@@ -356,21 +429,7 @@ func _count_unread(conversation_id: int) -> int:
 
 
 func _get_name(connection_id: int) -> String:
-	if _session.connections.has(connection_id):
-		return String(_session.connections[connection_id]["name"])
-	for message: Dictionary in _session.messages:
-		if int(message["from_id"]) == connection_id:
-			return String(message["sender"])
-		if int(message["to_id"]) == connection_id:
-			return String(message["receiver"])
-	return "AI"
-
-
-func _is_working(connection_id: int) -> bool:
-	for entry: Dictionary in _session.activity:
-		if int(entry["connection_id"]) == connection_id and entry["status"] in [WingmanSession.STATUS_RUNNING, WingmanSession.STATUS_WAITING]:
-			return true
-	return false
+	return _session.get_conversation_name(connection_id)
 
 
 func _describe_read_state(message: Dictionary) -> String:
@@ -390,7 +449,7 @@ func _empty_conversation_text() -> String:
 		return "No AI is connected yet."
 	if _conversation_id == WingmanSession.EVERYONE:
 		return "Messages to every AI, and what the AIs tell each other, show up here."
-	return "Write to %s below. Its answers show up here." % _get_name(_conversation_id)
+	return "Write to %s below. Its answers and its changes show up here." % _get_name(_conversation_id)
 
 
 func _make_hint(text: String) -> Label:
@@ -415,28 +474,12 @@ func _color(color_name: String) -> Color:
 	return _theme.get_color(color_name, "Editor")
 
 
-func _is_dark_theme() -> bool:
-	return _color("base_color").get_luminance() < 0.5
-
-
-func _thread_color() -> Color:
-	return _color("dark_color_1") if _is_dark_theme() else _color("base_color").darkened(0.04)
-
-
-func _bubble_color() -> Color:
-	return _color("base_color").lerp(_color("font_color"), 0.08)
-
-
 func _dim_text_color() -> Color:
 	return Color(_color("font_color"), 0.6)
 
 
 func _small_font_size() -> int:
 	return int(_theme.get_font_size("main_size", "EditorFonts") * 0.88)
-
-
-func _icon(icon_name: String) -> Texture2D:
-	return _theme.get_icon(icon_name, "EditorIcons")
 
 
 static func _escape_bbcode(text: String) -> String:

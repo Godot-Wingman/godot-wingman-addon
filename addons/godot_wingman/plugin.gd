@@ -54,6 +54,10 @@ const TOKEN_BYTE_COUNT := 24
 ## Created in the project's .godot folder once the panel has been brought to the front.
 ## Godot keeps the dock layout per project, so the tab is hidden again in every new project.
 const PANEL_SHOWN_MARKER_PATH := "res://.godot/godot_wingman/panel_shown"
+## For tests: seconds between automatic checkpoints.
+const AUTO_CHECKPOINT_ENVIRONMENT_VARIABLE := "GODOT_WINGMAN_AUTO_CHECKPOINT_SECONDS"
+## The project is busy: try the automatic checkpoint again after this long.
+const AUTO_CHECKPOINT_RETRY_SECONDS := 30.0
 ## Name of the temporary autoload that runs inside the game (runtime/game_bridge.gd).
 const GAME_BRIDGE_AUTOLOAD_NAME := "GodotWingmanGameBridge"
 
@@ -93,6 +97,7 @@ func _enter_tree() -> void:
 	context.game_bridge = _game_debugger_bridge
 	_session = WingmanSession.new(get_tree(), addon_directory)
 	context.session = _session
+	_plan_auto_checkpoint(_get_auto_checkpoint_seconds())
 	var dispatcher := RequestDispatcher.new()
 	for handler_group_script in HANDLER_GROUP_SCRIPTS:
 		var handler_group: RefCounted = handler_group_script.new(context)
@@ -105,7 +110,7 @@ func _enter_tree() -> void:
 
 	_bridge_server = BridgeServer.new(dispatcher, token, editor_information)
 	if _bridge_server.start_listening() != OK:
-		push_error("Godot Wingman: could not find a free port between %d and %d." % [BridgeServer.FIRST_PORT, BridgeServer.LAST_PORT])
+		push_error("Godot Wingman could not start: this computer allows no local connections (127.0.0.1). A firewall or security program may block Godot. Allow it, then turn the plugin off and on in Project Settings > Plugins.")
 		_bridge_server = null
 		return
 	add_child(_bridge_server)
@@ -125,8 +130,10 @@ func _enter_tree() -> void:
 		# A tab next to the Inspector: the chat is tall and narrow, and the bottom panel is
 		# shared with Output and Debugger.
 		add_control_to_dock(DOCK_SLOT_RIGHT_UL, _dock)
-		# Asked once, after the editor finished opening. "No" until the person says yes.
-		TelemetryConsent.ask_if_needed.call_deferred()
+		# Asked once, a while after an AI first connects. "No" until the person says yes.
+		if TelemetryConsent.is_question_needed():
+			_bridge_server.client_connected.connect(func(_connection_id: int, _ai_client: String) -> void:
+				_plan_telemetry_question(TelemetryConsent.get_delay_seconds()), CONNECT_ONE_SHOT)
 		_show_panel_the_first_time.call_deferred()
 
 	var registry_information := editor_information.duplicate()
@@ -140,11 +147,50 @@ func _enter_tree() -> void:
 	print("Godot Wingman %s: ready for AI connections on port %d." % [context.addon_version, _bridge_server.port])
 
 
+static func _get_auto_checkpoint_seconds() -> float:
+	var override := OS.get_environment(AUTO_CHECKPOINT_ENVIRONMENT_VARIABLE)
+	return override.to_float() if override.is_valid_float() else WingmanSession.AUTO_CHECKPOINT_SECONDS
+
+
+## Saves a checkpoint every few minutes while something changes, like a game does.
+func _plan_auto_checkpoint(delay_seconds: float) -> void:
+	var timer := Timer.new()
+	timer.one_shot = true
+	timer.wait_time = maxf(delay_seconds, 0.1)
+	add_child(timer)
+	timer.timeout.connect(func() -> void:
+		timer.queue_free()
+		if _session.is_calm():
+			_session.auto_save_checkpoint()
+			_plan_auto_checkpoint(_get_auto_checkpoint_seconds())
+		else:
+			_plan_auto_checkpoint(minf(AUTO_CHECKPOINT_RETRY_SECONDS, delay_seconds)))
+	timer.start()
+
+
+func _plan_telemetry_question(delay_seconds: float) -> void:
+	var timer := Timer.new()
+	timer.one_shot = true
+	timer.wait_time = maxf(delay_seconds, 0.1)
+	add_child(timer)
+	timer.timeout.connect(func() -> void:
+		timer.queue_free()
+		# Not on top of the running game or of an approval the AI waits for.
+		if EditorInterface.is_playing_scene() or _session.open_approval_entry_id != -1:
+			_plan_telemetry_question(30.0)
+		else:
+			TelemetryConsent.ask_if_needed())
+	timer.start()
+
+
 ## Godot calls this right before the game starts (Play button or run_game). The game
 ## bridge is added as an autoload only for this start; it is removed again as soon as
 ## the game is running (or stops).
 func _build() -> bool:
 	if not ProjectSettings.has_setting("autoload/" + GAME_BRIDGE_AUTOLOAD_NAME):
+		# Before the bridge is in project.godot: the checkpoint must not have it.
+		if _session != null:
+			_session.save_checkpoint_before_run()
 		add_autoload_singleton(GAME_BRIDGE_AUTOLOAD_NAME, _addon_directory.path_join("runtime/game_bridge.gd"))
 		# The game reads project.godot from disk when it starts, so it must be saved now.
 		ProjectSettings.save()

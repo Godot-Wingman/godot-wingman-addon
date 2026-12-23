@@ -11,6 +11,7 @@ const WingmanAi := preload("../session/wingman_ai.gd")
 const WingmanSession := preload("../session/wingman_session.gd")
 const NoticeBoard := preload("../session/notice_board.gd")
 const AiAppsDialog := preload("ai_apps_dialog.gd")
+const ChangeRow := preload("change_row.gd")
 const Composer := preload("composer.gd")
 const ConfirmationPrompt := preload("confirmation_prompt.gd")
 const MarkdownText := preload("markdown_text.gd")
@@ -19,7 +20,6 @@ const PanelStyle := preload("panel_style.gd")
 const SettingsWindow := preload("settings_window.gd")
 
 const PRIVACY_PAGE := "https://opencode.ai/docs/zen/"
-const UPDATE_COMMAND := "godot-wingman update"
 ## Id of the entry of the model select that opens the settings.
 const MODEL_SETTINGS_ID := 100000
 ## Tool name -> [while it runs, when it is done].
@@ -95,6 +95,8 @@ var _program_text: Label
 var _program_button: Button
 var _chat: VBoxContainer
 var _thread_scroll: ScrollContainer
+## The newest text is not in view yet, but should be.
+var _is_scroll_pending := false
 var _thread_list: VBoxContainer
 var _approval_holder: VBoxContainer
 var _composer: Composer
@@ -120,6 +122,10 @@ func _init(ai: WingmanAi, session: RefCounted) -> void:
 	_ai.state_changed.connect(_refresh)
 	_session.activity_changed.connect(_refresh_approval)
 	visibility_changed.connect(_refresh)
+	visibility_changed.connect(func() -> void:
+		if _is_scroll_pending and is_visible_in_tree():
+			_scroll_to_bottom()
+	)
 	_rebuild_thread()
 	_refresh()
 
@@ -188,8 +194,9 @@ func _build_chat() -> Control:
 	_thread_scroll = ScrollContainer.new()
 	_thread_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_thread_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	var thread_color := PanelStyle.color("dark_color_1") if PanelStyle.is_dark_theme() else PanelStyle.color("base_color").darkened(0.04)
-	_thread_scroll.add_theme_stylebox_override("panel", PanelStyle.make_box(thread_color, 4, 8))
+	_thread_scroll.add_theme_stylebox_override("panel", PanelStyle.make_box(Color(0, 0, 0, 0), 0, 4))
+	_chat.add_child(_build_name_line())
+	_chat.add_child(PanelStyle.make_line())
 	_chat.add_child(_thread_scroll)
 	var thread_column := VBoxContainer.new()
 	thread_column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -205,28 +212,31 @@ func _build_chat() -> Control:
 	_composer.send_pressed.connect(_send)
 	_composer.stop_pressed.connect(_ai.stop_answer)
 	_chat.add_child(_composer)
+	_mode_button = SettingsWindow.make_mode_button()
+	PanelStyle.make_text_select(_mode_button)
+	_mode_button.item_selected.connect(func(index: int) -> void: _ai.set_mode(WingmanSession.MODES[index]))
+	_composer.tool_row.add_child(_mode_button)
+	return _chat
+
+
+## The model that answers, like the name of the app in the My apps tab, and New chat.
+func _build_name_line() -> Control:
+	var name_line := HBoxContainer.new()
 	_model_button = OptionButton.new()
+	PanelStyle.make_text_select(_model_button)
+	_model_button.add_theme_font_override("font", PanelStyle.font("bold"))
 	_model_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_model_button.clip_text = true
 	_model_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_model_button.fit_to_longest_item = false
 	_model_button.tooltip_text = "The model that answers."
 	_model_button.item_selected.connect(_on_model_selected)
 	_model_button.get_popup().about_to_popup.connect(_ai.load_models)
-	_composer.top_row.add_child(_model_button)
-	_mode_button = SettingsWindow.make_mode_button()
-	_mode_button.fit_to_longest_item = false
-	_mode_button.item_selected.connect(func(index: int) -> void: _ai.set_mode(WingmanSession.MODES[index]))
-	_composer.top_row.add_child(_mode_button)
-
-	var new_chat_button := Button.new()
-	new_chat_button.icon = PanelStyle.icon("Clear")
-	new_chat_button.flat = true
-	new_chat_button.tooltip_text = "New chat: forget this conversation and start over."
-	new_chat_button.size_flags_horizontal = Control.SIZE_SHRINK_END | Control.SIZE_EXPAND
-	new_chat_button.pressed.connect(_ai.new_chat)
-	_composer.status_row.add_child(new_chat_button)
-	return _chat
+	name_line.add_child(_model_button)
+	var new_chat_link := PanelStyle.make_link("New chat", _ai.new_chat)
+	new_chat_link.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	new_chat_link.tooltip_text = "Forgets this conversation and starts over."
+	name_line.add_child(new_chat_link)
+	return name_line
 
 
 # --- Refreshing -----------------------------------------------------------------------
@@ -244,14 +254,14 @@ func _refresh() -> void:
 		_program_text.text = "Wingman AI needs the Godot Wingman program on this computer. The addon alone cannot run an AI."
 		_program_button.text = "Show how to install it"
 	elif problem == WingmanAi.PROGRAM_TOO_OLD:
-		_program_text.text = "Wingman AI needs Godot Wingman %s or newer. This computer has %s. Run this in a terminal:\n%s" % [WingmanAi.MINIMUM_PROGRAM_VERSION, _ai.get_program().get("version", "an older one"), UPDATE_COMMAND]
-		_program_button.text = "Copy the command"
+		_program_text.text = "Wingman AI needs Godot Wingman %s or newer. This computer has %s." % [WingmanAi.MINIMUM_PROGRAM_VERSION, _ai.get_program().get("version", "an older one")]
+		_program_button.text = "Update the program" if AiAppsDialog.can_run_installer() else "Copy the update command"
 	if _first_screen.visible:
 		_refresh_start_button()
 	if not _chat.visible:
 		return
 	_composer.set_busy(_ai.is_working)
-	_composer.text_edit.placeholder_text = "Wingman AI is working..." if _ai.is_working else "Write to Wingman AI."
+	_composer.text_edit.placeholder_text = "Wingman AI is working..." if _ai.is_working else "Message Wingman AI"
 	_mode_button.select(WingmanSession.MODES.find(_ai.get_mode()))
 	_mode_button.tooltip_text = "What Wingman AI may do.\n\n%s" % WingmanSession.MODE_TOOLTIP
 	_refresh_model_button()
@@ -325,10 +335,13 @@ func _on_item_added(_index: int) -> void:
 	if _item_controls.is_empty():
 		_rebuild_thread()
 		return
+	# The person's own message and a question to them are always shown.
+	var should_scroll: bool = _is_at_end() or _ai.items[_item_controls.size()]["type"] in ["person", "question"]
 	var control := _build_item(_item_controls.size())
 	_item_controls.append(control)
 	_thread_list.add_child(control)
-	_scroll_to_bottom.call_deferred()
+	if should_scroll:
+		_scroll_to_bottom.call_deferred()
 
 
 ## Text arrives in many small pieces: each changed item is drawn once per frame.
@@ -339,6 +352,7 @@ func _on_item_changed(index: int) -> void:
 
 
 func _redraw_changed_items() -> void:
+	var should_scroll := _is_at_end()
 	for index: int in _changed_items:
 		if index >= _item_controls.size() or index >= _ai.items.size():
 			continue
@@ -349,7 +363,8 @@ func _redraw_changed_items() -> void:
 		old_control.queue_free()
 		_item_controls[index] = control
 	_changed_items.clear()
-	_scroll_to_bottom.call_deferred()
+	if should_scroll:
+		_scroll_to_bottom.call_deferred()
 
 
 func _build_item(index: int) -> Control:
@@ -375,7 +390,7 @@ func _build_person_message(text: String) -> Control:
 	row.add_child(spacer)
 	var bubble := PanelContainer.new()
 	bubble.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	bubble.add_theme_stylebox_override("panel", PanelStyle.make_box(Color(PanelStyle.color("accent_color"), 0.2), 8, 8))
+	bubble.add_theme_stylebox_override("panel", PanelStyle.make_bubble_box())
 	row.add_child(bubble)
 	bubble.add_child(MessageBlocks.build_text_block(text.replace("[", "[lb]")))
 	return row
@@ -384,9 +399,6 @@ func _build_person_message(text: String) -> Control:
 func _build_answer(text: String) -> Control:
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", PanelStyle.scaled(3))
-	var sender := PanelStyle.make_small_label("Wingman AI")
-	sender.add_theme_font_size_override("font_size", PanelStyle.small_font_size())
-	column.add_child(sender)
 	var font_size := EditorInterface.get_editor_theme().get_font_size("main_size", "EditorFonts")
 	var colors := {"dim": PanelStyle.dim_text_color(), "code_background": MessageBlocks.code_background_color(), "link": PanelStyle.color("accent_color").lightened(0.2)}
 	for part: Dictionary in MarkdownText.to_parts(text, colors, font_size):
@@ -397,10 +409,25 @@ func _build_answer(text: String) -> Control:
 	return column
 
 
-## One line per step: a tick or a dot, what it did in plain words, and on what.
+## What a step changed (change_row.gd), or the step in words when it changed nothing. A step
+## that failed after it changed something shows both.
 func _build_step(item: Dictionary) -> Control:
+	var activity_id := int(item.get("activity_id", -1))
+	if activity_id == -1 or Array(_session.find_entry(activity_id).get("changed_files", [])).is_empty():
+		return _build_step_line(item)
+	var change_row := ChangeRow.new(_session, _session.find_entry(activity_id), _session.get_step_changes(activity_id))
+	if String(item["status"]) == "completed":
+		return change_row
+	var column := VBoxContainer.new()
+	column.add_child(_build_step_line(item))
+	column.add_child(change_row)
+	return column
+
+
+## One line per step: a tick or a dot, what it did in plain words, and on what.
+func _build_step_line(item: Dictionary) -> Control:
 	var box := PanelContainer.new()
-	box.add_theme_stylebox_override("panel", PanelStyle.make_box(Color(PanelStyle.color("font_color"), 0.04), 4, 4))
+	box.add_theme_stylebox_override("panel", PanelStyle.make_row_box())
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", PanelStyle.scaled(5))
 	box.add_child(row)
@@ -420,7 +447,7 @@ func _build_step(item: Dictionary) -> Control:
 
 
 static func describe_step(tool_name: String, is_running: bool) -> String:
-	var short_name := tool_name.trim_prefix("godot_wingman_")
+	var short_name := tool_name.trim_prefix(WingmanAi.WINGMAN_TOOL_PREFIX)
 	if STEP_WORDS.has(short_name):
 		return STEP_WORDS[short_name][0 if is_running else 1]
 	return short_name.replace("_", " ").capitalize()
@@ -507,16 +534,28 @@ func _send() -> void:
 
 func _on_program_button_pressed() -> void:
 	if _ai.get_program_problem() == WingmanAi.PROGRAM_TOO_OLD:
-		DisplayServer.clipboard_set(UPDATE_COMMAND)
-		_program_button.text = "Copied"
+		if AiAppsDialog.can_run_installer():
+			AiAppsDialog.run_installer_in_terminal()
+		else:
+			DisplayServer.clipboard_set(AiAppsDialog.get_install_command())
+			_program_button.text = "Copied. Paste it in a terminal"
 		return
 	var ai_apps_dialog := AiAppsDialog.new()
 	EditorInterface.get_base_control().add_child(ai_apps_dialog)
 	ai_apps_dialog.open()
 
 
+## A person who reads further up stays there when more text arrives.
+func _is_at_end() -> bool:
+	var scroll_bar := _thread_scroll.get_v_scroll_bar()
+	return _is_scroll_pending or scroll_bar.value + scroll_bar.page >= scroll_bar.max_value - PanelStyle.scaled(8)
+
+
+## While the view is hidden, its texts have no height yet: it scrolls when it is shown.
 func _scroll_to_bottom() -> void:
-	if not is_inside_tree():
+	_is_scroll_pending = true
+	if not is_inside_tree() or not is_visible_in_tree():
 		return
 	await get_tree().process_frame
 	_thread_scroll.scroll_vertical = int(_thread_scroll.get_v_scroll_bar().max_value)
+	_is_scroll_pending = false

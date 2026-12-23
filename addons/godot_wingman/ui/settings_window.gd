@@ -10,7 +10,7 @@ const TelemetryConsent := preload("telemetry_consent.gd")
 const WingmanSession := preload("../session/wingman_session.gd")
 const WingmanAi := preload("../session/wingman_ai.gd")
 
-const TELEMETRY_TEXT := "Version, system, Godot version, AI app, and how often each tool ran. Never your project, files, prompts or IP address."
+const TELEMETRY_TEXT := "Version, system, Godot version, AI app, and how often each tool ran, failed or was refused. Never your project, files, prompts or IP address."
 const TELEMETRY_OFF_BY_ENVIRONMENT_TEXT := "Switched off on this computer by the environment variable GODOT_WINGMAN_NO_TELEMETRY or DO_NOT_TRACK. Nothing is sent."
 const TELEMETRY_PAGE := "https://github.com/Godot-Wingman/godot-wingman/blob/main/docs/TELEMETRY.md"
 const PAGE_AI_APPS := 0

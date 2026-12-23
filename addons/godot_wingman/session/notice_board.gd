@@ -193,15 +193,17 @@ func report_person_edit(action_name: String, place: String) -> void:
 		_append_to_queue(queue, notice)
 
 
-func report_went_back(step_description: String, outcome: Dictionary) -> void:
+## `from_connection` is PERSON or the AI that went back; `target` is for example
+## "before step 4" or "the checkpoint \"Boss fight works\"".
+func report_went_back(from_connection: int, who: String, target: String, outcome: Dictionary) -> void:
 	var parts := PackedStringArray()
 	if not Array(outcome.get("changed", [])).is_empty():
 		parts.append("restored: " + ", ".join(PackedStringArray(outcome["changed"])))
 	if not Array(outcome.get("removed", [])).is_empty():
-		parts.append("deleted (created after that step): " + ", ".join(PackedStringArray(outcome["removed"])))
+		parts.append("deleted (created later): " + ", ".join(PackedStringArray(outcome["removed"])))
 	var changes := "; ".join(parts) if not parts.is_empty() else "no files changed"
-	_add(_make_notice(KIND_WENT_BACK, PERSON, "",
-		"The person went back to before %s in the Godot Wingman panel (%s). Read these files again before you change them; work done after that step is gone." % [step_description, changes]))
+	_add(_make_notice(KIND_WENT_BACK, from_connection, who,
+		"%s went back to %s (%s). Read these files again before you change them; work done after that is gone." % [who, target, changes]))
 
 
 ## The news for one connection, as text lines, and empties its queue.

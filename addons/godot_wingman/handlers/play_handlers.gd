@@ -8,6 +8,7 @@ const WingmanError := preload("../utils/wingman_error.gd")
 
 const DEFAULT_GAME_REQUEST_TIMEOUT_SECONDS := 30.0
 const GAME_START_TIMEOUT_SECONDS := 30.0
+const FIRST_FRAMES_SECONDS := 0.3
 
 var _context: RefCounted
 
@@ -29,6 +30,7 @@ func _run_game(params: Dictionary) -> Variant:
 		EditorInterface.stop_playing_scene()
 		await _context.get_scene_tree().create_timer(0.5).timeout
 
+	_context.game_bridge.is_started_by_ai = true
 	var scene := String(params.get("scene", "main"))
 	match scene:
 		"main":
@@ -51,11 +53,13 @@ func _run_game(params: Dictionary) -> Variant:
 			"The game started but did not connect within the time limit.",
 			"It may have crashed at startup: read get_logs (the editor shows game errors there too), or take_editor_screenshot to look at the Debugger panel."
 		)
+	# Errors in the first frames (every _ready) should be in this answer.
+	await _context.get_scene_tree().create_timer(FIRST_FRAMES_SECONDS).timeout
 	var state: Dictionary = await _context.game_bridge.request("get_state", {}, DEFAULT_GAME_REQUEST_TIMEOUT_SECONDS)
 	return {"running": true, "scene": scene, "state": state.get("result")}
 
 
-func _stop_game(_params: Dictionary) -> Dictionary:
+func _stop_game(_params: Dictionary) -> Variant:
 	var was_running := EditorInterface.is_playing_scene()
 	EditorInterface.stop_playing_scene()
 	return {"stopped": was_running}

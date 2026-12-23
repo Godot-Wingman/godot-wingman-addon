@@ -12,6 +12,7 @@ extends AcceptDialog
 ## the one-line installer instead.
 
 const EditorRegistryFile := preload("../bridge/editor_registry_file.gd")
+const PanelStyle := preload("panel_style.gd")
 
 const INSTALLATION_FILE_NAME := "installation.json"
 const WINDOWS_INSTALL_COMMAND := "irm https://raw.githubusercontent.com/Godot-Wingman/godot-wingman/main/install/install.ps1 | iex"
@@ -40,7 +41,13 @@ const DOWNLOAD_PAGES := {
 	"vscode": "https://code.visualstudio.com/download",
 }
 
+## The order of the list: what is ready or can be connected first, missing apps last.
+const OUTCOME_ORDER := ["already set up", "would add", "would update", "failed", "skipped"]
+const INSTALL_CHECK_SECONDS := 2.0
+
 var _content: VBoxContainer
+## Runs while the window offers the installer, to notice when it is done.
+var _install_check_timer: Timer
 var _setup_thread: Thread
 ## True while the running setup is a Connect button's, not the status check.
 var _is_configuring := false
@@ -58,6 +65,12 @@ func _init() -> void:
 	_content.custom_minimum_size.x = 600 * editor_scale
 	_content.add_theme_constant_override("separation", int(10 * editor_scale))
 	add_child(_content)
+	_install_check_timer = Timer.new()
+	_install_check_timer.wait_time = INSTALL_CHECK_SECONDS
+	_install_check_timer.timeout.connect(func() -> void:
+		if not read_installation().is_empty():
+			refresh())
+	add_child(_install_check_timer)
 	confirmed.connect(queue_free)
 	canceled.connect(queue_free)
 	tree_exiting.connect(_wait_for_setup_thread)
@@ -70,6 +83,7 @@ func open() -> void:
 
 
 func refresh() -> void:
+	_install_check_timer.stop()
 	var installation := read_installation()
 	if installation.is_empty():
 		_show_install_offer()
@@ -149,7 +163,12 @@ func _show_apps(result: Dictionary) -> void:
 		_content.add_child(note_label)
 		_note = ""
 	var intro := Label.new()
-	intro.text = "Godot Wingman %s works with these AI apps. After you connect one, restart it." % result.get("version", "")
+	var steps: Array = result.get("steps", []).duplicate()
+	var has_connected_app := steps.any(func(step: Dictionary) -> bool: return step.get("outcome", "") == "already set up")
+	if has_connected_app:
+		intro.text = "Restart an app that was just connected. Then write to it, for example:\n\"Look at my open Godot project and tell me what is in it.\""
+	else:
+		intro.text = "Choose the AI app you use. Restart it after you connect it."
 	intro.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_content.add_child(intro)
 
@@ -160,13 +179,17 @@ func _show_apps(result: Dictionary) -> void:
 	grid.add_theme_constant_override("v_separation", int(8 * editor_scale))
 	_content.add_child(grid)
 	var editor_theme := EditorInterface.get_editor_theme()
-	for step: Dictionary in result.get("steps", []):
+	var sorted_steps: Array = []
+	for listed_outcome: String in OUTCOME_ORDER:
+		sorted_steps.append_array(steps.filter(func(step: Dictionary) -> bool: return step.get("outcome", "") == listed_outcome))
+	for step: Dictionary in sorted_steps:
 		var outcome := String(step.get("outcome", ""))
 		var client_id := String(step.get("id", ""))
 		var client_name := String(step.get("client", ""))
 		var status_icon := TextureRect.new()
 		status_icon.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
-		status_icon.texture = editor_theme.get_icon(_status_icon_name(outcome), "EditorIcons")
+		if _status_icon_name(outcome) != "":
+			status_icon.texture = editor_theme.get_icon(_status_icon_name(outcome), "EditorIcons")
 		grid.add_child(status_icon)
 
 		var name_label := Label.new()
@@ -223,7 +246,7 @@ static func _status_icon_name(outcome: String) -> String:
 			return "StatusWarning"
 		"failed":
 			return "StatusError"
-	return "Remove"
+	return ""
 
 
 func _configure(client_id: String) -> void:
@@ -239,9 +262,10 @@ func _configure(client_id: String) -> void:
 func _show_install_offer() -> void:
 	_clear()
 	var is_windows := OS.get_name() == "Windows"
-	var install_command := WINDOWS_INSTALL_COMMAND if is_windows else UNIX_INSTALL_COMMAND
+	var install_command := get_install_command()
+	var has_install_button := can_run_installer()
 	var explanation := Label.new()
-	explanation.text = "The Godot Wingman program is not installed on this computer yet. It is what your AI app starts, and it adds itself to the AI apps it finds.\n\nInstall it with this command in %s:" % ("PowerShell" if is_windows else "a terminal")
+	explanation.text = "One part is still missing: a small program that lets your AI app reach Godot. It is free and open source, and connects itself to the AI apps on this computer.\n\n%s in %s:" % ["The button below installs it. Or run this command yourself" if has_install_button else "Install it with this command", "PowerShell" if is_windows else "a terminal"]
 	explanation.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_content.add_child(explanation)
 
@@ -259,20 +283,33 @@ func _show_install_offer() -> void:
 
 	var buttons := HBoxContainer.new()
 	_content.add_child(buttons)
-	if is_windows or OS.get_name() == "macOS":
+	if has_install_button:
 		var install_button := Button.new()
-		install_button.text = "Open a terminal and install"
+		install_button.text = "Install"
+		PanelStyle.make_primary(install_button)
 		install_button.tooltip_text = "Runs the command above in a new %s window." % ("PowerShell" if is_windows else "Terminal")
-		install_button.pressed.connect(func() -> void: _run_installer_in_terminal(install_command))
+		install_button.pressed.connect(run_installer_in_terminal)
 		buttons.add_child(install_button)
 	var check_again_button := Button.new()
 	check_again_button.text = "Check again"
 	check_again_button.pressed.connect(refresh)
 	buttons.add_child(check_again_button)
+	_install_check_timer.start()
 	reset_size.call_deferred()
 
 
-func _run_installer_in_terminal(install_command: String) -> void:
+static func get_install_command() -> String:
+	return WINDOWS_INSTALL_COMMAND if OS.get_name() == "Windows" else UNIX_INSTALL_COMMAND
+
+
+## Linux has no terminal program that is always there, so people run the command themselves.
+static func can_run_installer() -> bool:
+	return OS.get_name() in ["Windows", "macOS"]
+
+
+## Installs the program, or updates it when it is there already.
+static func run_installer_in_terminal() -> void:
+	var install_command := get_install_command()
 	if OS.get_name() == "Windows":
 		OS.create_process("powershell.exe", ["-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", install_command], true)
 	else:

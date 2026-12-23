@@ -7,6 +7,10 @@ const WingmanError := preload("../utils/wingman_error.gd")
 const ValueCodec := preload("../utils/value_codec.gd")
 const PropertyEditing := preload("../utils/property_editing.gd")
 
+## Limits for describing a resource inside the list of its node's properties.
+const MAX_RESOURCE_SETTINGS := 12
+const MAX_SETTING_LENGTH := 200
+
 var _context: RefCounted
 
 
@@ -62,7 +66,26 @@ func _get_properties(params: Dictionary) -> Variant:
 
 func _format_value(value: Variant, scene_root: Node) -> String:
 	var json_value: Variant = ValueCodec.to_json_value(value, scene_root)
+	if value is Resource and json_value is Dictionary:
+		json_value["settings"] = _describe_settings(value, scene_root)
 	return json_value if json_value is String and not value is String else JSON.stringify(json_value)
+
+
+## The changed settings of a resource that is not a file of its own, such as the size of a shape.
+func _describe_settings(resource: Resource, scene_root: Node) -> Dictionary:
+	var settings := {}
+	for property in PropertyEditing.list_inspector_properties(resource):
+		var property_name := String(property["name"])
+		var value: Variant = resource.get(property_name)
+		if PropertyEditing.is_default_value(resource, property_name, value) or value == null:
+			continue
+		if settings.size() >= MAX_RESOURCE_SETTINGS:
+			settings["..."] = "more settings: get_resource_properties shows them"
+			break
+		var json_value: Variant = ValueCodec.to_json_value(value, scene_root)
+		var text: String = json_value if json_value is String else JSON.stringify(json_value)
+		settings[property_name] = json_value if text.length() <= MAX_SETTING_LENGTH else text.left(MAX_SETTING_LENGTH) + "..."
+	return settings
 
 
 func _set_properties(params: Dictionary) -> Variant:
