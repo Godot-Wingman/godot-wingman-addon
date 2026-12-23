@@ -46,6 +46,11 @@ static func get_unsaved_scene_paths() -> PackedStringArray:
 	return PackedStringArray(read_unsaved_scenes(open_scenes).keys())
 
 
+## True only when Godot itself says so (4.7 and newer), never from comparing the text.
+static func is_known_unsaved(scene_path: String) -> bool:
+	return _can_ask_editor and get_unsaved_scene_paths().has(scene_path)
+
+
 ## Open scenes that were never saved, by the name of their root: no checkpoint has them.
 static func get_never_saved_scenes() -> PackedStringArray:
 	var root_names := PackedStringArray()

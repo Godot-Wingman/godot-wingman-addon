@@ -157,12 +157,16 @@ func _save_scene(params: Dictionary) -> Variant:
 		if not FileAccess.file_exists(new_path) or scene_root.scene_file_path != new_path:
 			return WingmanError.new("SAVE_FAILED", "The editor did not save the scene as '%s'." % new_path, "Read get_logs with levels [\"error\"] to see why.")
 		return {"saved_as": new_path}
+	var written_paths: Array[String] = []
+	var note_written_path := func(written_path: String) -> void: written_paths.append(written_path)
+	_context.plugin.scene_saved.connect(note_written_path)
 	var save_error := EditorInterface.save_scene()
+	_context.plugin.scene_saved.disconnect(note_written_path)
 	if save_error != OK:
 		return WingmanError.new("SAVE_FAILED", "Saving failed: %s." % error_string(save_error), "A new scene needs a path: pass path, for example \"res://levels/level_1.tscn\".")
 	var saved_path: String = _context.get_edited_scene_root().scene_file_path
-	# save_scene() also says OK when Godot could not write the scene.
-	if OpenSceneSnapshots.get_unsaved_scene_paths().has(saved_path):
+	# save_scene() also says OK when Godot refused to write the scene.
+	if not written_paths.has(saved_path) or OpenSceneSnapshots.is_known_unsaved(saved_path):
 		return WingmanError.new("SAVE_FAILED", "Godot could not save '%s'; the file still has the old scene." % saved_path, "Read get_logs with levels [\"error\"] to see why.")
 	return {"saved": saved_path}
 
