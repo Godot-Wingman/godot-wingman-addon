@@ -64,7 +64,8 @@ func _render_view(params: Dictionary) -> Variant:
 	render_viewport.size = Vector2i(int(params.get("width", DEFAULT_RENDER_WIDTH)), int(params.get("height", DEFAULT_RENDER_HEIGHT)))
 	render_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	render_viewport.own_world_3d = true
-	var scene_copy: Node = scene_root.duplicate(Node.DUPLICATE_USE_INSTANTIATION)
+	# Node by node: DUPLICATE_USE_INSTANTIATION would load the scene file, without unsaved changes.
+	var scene_copy: Node = scene_root.duplicate(0)
 	render_viewport.add_child(scene_copy)
 	_context.plugin.add_child(render_viewport)
 
