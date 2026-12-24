@@ -5,6 +5,14 @@ extends RefCounted
 ## editor) and execute_game_script (in the running game).
 
 
+## A project can turn these warnings into errors for its own scripts. Short code written for one
+## call must still run there.
+const IGNORED_WARNINGS: Array[String] = [
+	"untyped_declaration", "inferred_declaration", "unsafe_property_access", "unsafe_method_access",
+	"unsafe_cast", "unsafe_call_argument", "return_value_discarded", "unused_variable",
+]
+
+
 ## Wraps `code` into a script that extends `base_script_path`. Unless the code defines
 ## `func run():` itself, it becomes the body of run(). Returns the source and how many
 ## lines were added before the AI's first line (to correct error line numbers).
@@ -19,6 +27,10 @@ static func prepare(code: String, base_script_path: String, needs_tool_annotatio
 		header_lines.append("@tool")
 	if not has_extends_line:
 		header_lines.append("extends \"%s\"" % base_script_path)
+		# Not before an "extends" line of the code itself: that one has to come first. Ignoring a
+		# warning twice is an error.
+		if not code.contains("@warning_ignore_start"):
+			header_lines.append("@warning_ignore_start(\"%s\")" % "\", \"".join(IGNORED_WARNINGS))
 
 	var body := code
 	if not has_run_function:

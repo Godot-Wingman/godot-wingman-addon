@@ -27,7 +27,7 @@ static func describe(panel_version: String, installed_version: String, running_v
 	if not older_versions.is_empty():
 		lines.append("An AI app is still using the older Godot Wingman %s. Restart that app to use %s." % [", ".join(older_versions), panel_version])
 	if not newer_versions.is_empty():
-		lines.append("This panel is version %s, but your AI app uses the newer Godot Wingman %s. Ask your AI to \"update the Godot Wingman addon\", then restart Godot." % [panel_version, ", ".join(newer_versions)])
+		lines.append("This panel is version %s, but your AI app uses the newer Godot Wingman %s. Ask your AI to \"update the Godot Wingman addon\": it also restarts Godot." % [panel_version, ", ".join(newer_versions)])
 	return {"text": "\n".join(lines), "is_program_old": false}
 
 
