@@ -1,3 +1,5 @@
+<div align="center">
+
 # <img src="https://raw.githubusercontent.com/Godot-Wingman/godot-wingman/main/docs/images/logo.png" alt="Godot Wingman logo: a W with two wings" width="38" align="top"> Godot Wingman addon
 
 **This is the editor half of Godot Wingman, a free MCP server for the Godot 4 editor. The addon does the work inside Godot. The program that AI apps start is in the [main repository](https://github.com/Godot-Wingman/godot-wingman). Both are needed.**
@@ -7,6 +9,8 @@
   <picture><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Godot-Wingman/godot-wingman/main/docs/images/badges/godot-light.svg"><img alt="Godot 4.5 and newer" src="https://raw.githubusercontent.com/Godot-Wingman/godot-wingman/main/docs/images/badges/godot.svg"></picture>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="LICENSE"><picture><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Godot-Wingman/godot-wingman/main/docs/images/badges/license-light.svg"><img alt="License: AGPL-3.0" src="https://raw.githubusercontent.com/Godot-Wingman/godot-wingman/main/docs/images/badges/license.svg"></picture></a>
 </p>
+
+</div>
 
 ## Facts
 
