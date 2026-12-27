@@ -18,7 +18,7 @@ static func refresh_script(script_path: String) -> void:
 	if script == null or _is_same_text(script.source_code, text_on_disk):
 		return
 	var code_editor := _find_code_editor(script_path)
-	if code_editor != null and code_editor.get_version() != code_editor.get_saved_version():
+	if has_unsaved_text(script_path):
 		return  # The person is typing in it; the file is the older one.
 	var text_before := script.source_code
 	script.source_code = text_on_disk
@@ -77,6 +77,12 @@ static func has_node_in_file(scene_root: Node, node_path: String) -> bool:
 
 static func _is_same_text(first: String, second: String) -> bool:
 	return first == second or first.replace("\r\n", "\n") == second.replace("\r\n", "\n")
+
+
+## True when somebody typed in this script in the Script editor and did not save it.
+static func has_unsaved_text(script_path: String) -> bool:
+	var code_editor := _find_code_editor(script_path)
+	return code_editor != null and code_editor.get_version() != code_editor.get_saved_version()
 
 
 ## The text field of the script editor that shows this script, or null.

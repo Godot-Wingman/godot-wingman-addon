@@ -123,6 +123,8 @@ func _validate_script(params: Dictionary) -> Variant:
 		return WingmanError.new("NOT_A_SCRIPT", "'%s' is not a script." % script_path, "Pass a .gd or .cs file.")
 	var result := {"path": script_path}
 	result.merge(await check_script(script_path))
+	if OutsideChanges.has_unsaved_text(script_path):
+		result["note"] = "This is about the text in the Script editor, which is not saved yet. The file on disk was not checked."
 	return result
 
 

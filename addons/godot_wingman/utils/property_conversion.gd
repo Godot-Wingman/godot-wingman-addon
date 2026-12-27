@@ -135,7 +135,7 @@ static func _describe_missing_property(object: Object, property_path: String) ->
 ## for flags. Empty when `input` is no name.
 static func _read_choice(object: Object, property_information: Dictionary, input: Variant) -> Dictionary:
 	var is_flags := int(property_information["hint"]) == PROPERTY_HINT_FLAGS
-	if is_flags and input is String and (input.contains("|") or input.contains(",")):
+	if is_flags and input is String and not input.replace("|", ",").split(",", false).is_empty() and (input.contains("|") or input.contains(",")):
 		input = Array(input.replace("|", ",").split(",", false))
 	if is_flags and input is Array:
 		var flags := 0

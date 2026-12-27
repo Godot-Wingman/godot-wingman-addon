@@ -66,17 +66,23 @@ static func _replace_text(source_code: String, edit: Dictionary, script_path: St
 	if occurrence_count > 1 and not bool(edit.get("replace_all", false)):
 		return WingmanError.new("TEXT_NOT_UNIQUE", "old_text appears %d times." % occurrence_count, "Include more surrounding lines to make it unique, or pass replace_all: true.")
 	if occurrence_count > 0:
-		var indented_text := _indent_like(new_text, source_code, source_code.find(old_text)) if occurrence_count == 1 else new_text
-		return {
-			"source": source_code.replace(old_text, indented_text),
-			"adapted": [] if indented_text == new_text else ["new_text was indented like the file"],
-		}
+		var result := ""
+		var is_adapted := false
+		var position := 0
+		var start := source_code.find(old_text)
+		while start >= 0:
+			var indented_text := _indent_like(new_text, source_code, start)
+			is_adapted = is_adapted or indented_text != new_text
+			result += source_code.substr(position, start - position) + indented_text
+			position = start + old_text.length()
+			start = source_code.find(old_text, position)
+		return {"source": result + source_code.substr(position), "adapted": ["new_text was indented like the file"] if is_adapted else []}
 	var similar_place := _find_similar_place(source_code, old_text, new_text)
 	if similar_place.is_empty():
 		return _describe_missing_text(source_code, old_text, new_text, script_path)
-	var start: int = similar_place["start"]
+	var place_start: int = similar_place["start"]
 	return {
-		"source": source_code.left(start) + String(similar_place["new_text"]) + source_code.substr(start + int(similar_place["length"])),
+		"source": source_code.left(place_start) + String(similar_place["new_text"]) + source_code.substr(place_start + int(similar_place["length"])),
 		"adapted": similar_place["adapted"],
 	}
 
@@ -88,7 +94,8 @@ static func _replace_lines(source_code: String, params: Dictionary) -> Variant:
 	if first_line < 1 or last_line < first_line - 1 or last_line > lines.size():
 		return WingmanError.new("INVALID_RANGE", "Lines %d-%d are outside the file (%d lines)." % [first_line, last_line, lines.size()], "The file may have changed since you read it: read it again with read_script.")
 	var new_text := _read_text(params, "new_text")
-	var line_start := "\n".join(lines.slice(0, first_line - 1)).length() + (1 if first_line > 1 else 0)
+	# The end of the file when the lines are added after the last one.
+	var line_start := mini("\n".join(lines.slice(0, first_line - 1)).length() + (1 if first_line > 1 else 0), source_code.length())
 	var indented_text := _indent_like(new_text, source_code, line_start)
 	return {
 		"source": "\n".join(lines.slice(0, first_line - 1) + indented_text.split("\n") + lines.slice(last_line)),
