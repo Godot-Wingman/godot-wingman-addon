@@ -14,6 +14,8 @@ const WingmanSession := preload("../session/wingman_session.gd")
 
 ## How many changed files list_checkpoints names for each checkpoint.
 const MAXIMUM_LISTED_FILES := 5
+## So that the name fits in one line of the panel.
+const LONGEST_CHECKPOINT_NAME := 80
 
 var _context: RefCounted
 
@@ -141,6 +143,8 @@ func _save_checkpoint(params: Dictionary) -> Variant:
 	var checkpoint_name := String(params.get("name", "")).strip_edges()
 	if checkpoint_name.is_empty():
 		return WingmanError.new("EMPTY_NAME", "The checkpoint needs a name.", "Say what works now, for example \"Boss fight works\".")
+	if checkpoint_name.length() > LONGEST_CHECKPOINT_NAME:
+		checkpoint_name = checkpoint_name.left(LONGEST_CHECKPOINT_NAME - 1) + "…"
 	var caller := _get_caller(params)
 	var maker: String = _context.session.get_connection_name(int(caller.get("connection_id", -1)), String(caller.get("ai_client", "AI")))
 	var checkpoint: Dictionary = _context.session.save_checkpoint(checkpoint_name, maker)

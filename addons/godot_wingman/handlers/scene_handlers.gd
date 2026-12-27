@@ -124,10 +124,11 @@ func _open_scene(params: Dictionary) -> Variant:
 	if not load(scene_path) is PackedScene:
 		return WingmanError.new("NOT_A_SCENE", "'%s' is not a scene." % scene_path, "Scripts are read with read_script; use list_files with filter \"*.tscn\" to find scenes.")
 	var was_reloaded := false
-	if EditorInterface.get_open_scenes().has(scene_path) and (bool(params.get("discard_changes", false)) or OpenSceneSnapshots.is_file_changed_outside(scene_path)):
+	if EditorInterface.get_open_scenes().has(scene_path) and OpenSceneSnapshots.is_file_changed_outside(scene_path):
 		ResourceLoader.load(scene_path, "", ResourceLoader.CACHE_MODE_REPLACE)
 		EditorInterface.reload_scene_from_path(scene_path)
 		await _context.get_scene_tree().process_frame
+		OpenSceneSnapshots.remember_file(scene_path)
 		was_reloaded = true
 	EditorInterface.open_scene_from_path(scene_path)
 	await _context.get_scene_tree().process_frame
@@ -256,7 +257,7 @@ func _add_node(params: Dictionary) -> Variant:
 	var new_node: Variant = instantiate_node_type(node_type)
 	if new_node is WingmanError and new_node.code == "UNKNOWN_TYPE":
 		# The class may be in a file written a moment ago, outside Godot.
-		await OutsideChanges.scan_project(_context.get_scene_tree())
+		await OutsideChanges.find_new_classes([node_type], _context.get_scene_tree())
 		new_node = instantiate_node_type(node_type)
 	if new_node is WingmanError:
 		return new_node

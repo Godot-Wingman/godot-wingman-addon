@@ -128,6 +128,6 @@ func _init() -> void:
 	add_child(message)
 	confirmed.connect(func() -> void: write_choice(true, true))
 	# "No" to the second question keeps the first answer.
-	canceled.connect(func() -> void: write_choice(asks_only_about_errors, false))
+	canceled.connect(func() -> void: write_choice(asks_only_about_errors and read_choice() == Choice.YES, false))
 	confirmed.connect(queue_free)
 	canceled.connect(queue_free)

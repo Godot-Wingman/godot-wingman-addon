@@ -188,12 +188,30 @@ static func from_json_value(input: Variant, target_type: int, target_class: Stri
 	)
 
 
+## Types Godot converts into each other without losing what was meant.
+const CONVERTIBLE_TYPES := [
+	[TYPE_BOOL, TYPE_INT, TYPE_FLOAT], [TYPE_STRING, TYPE_STRING_NAME, TYPE_NODE_PATH],
+	[TYPE_VECTOR2, TYPE_VECTOR2I], [TYPE_VECTOR3, TYPE_VECTOR3I], [TYPE_VECTOR4, TYPE_VECTOR4I],
+	[TYPE_RECT2, TYPE_RECT2I], [TYPE_BASIS, TYPE_QUATERNION], [TYPE_TRANSFORM3D, TYPE_PROJECTION],
+]
+
+
 static func _convert_variant(value: Variant, target_type: int, target_class: String, scene_root: Node) -> Dictionary:
 	if typeof(value) == target_type:
 		return _success(value)
 	if target_type == TYPE_OBJECT:
 		return _parse_object(value, target_class, scene_root)
+	# Godot turns a value it cannot convert, such as a Vector2 for a number, into 0 without a word.
+	if not _is_same_family(typeof(value), target_type):
+		return _failure("Expected a %s but got a %s." % [type_string(target_type), type_string(typeof(value))])
 	return _success(type_convert(value, target_type))
+
+
+static func _is_same_family(first_type: int, second_type: int) -> bool:
+	for family: Array in CONVERTIBLE_TYPES:
+		if family.has(first_type) and family.has(second_type):
+			return true
+	return _is_packed_array_type(first_type) and second_type == TYPE_ARRAY or first_type == TYPE_ARRAY and _is_packed_array_type(second_type)
 
 
 static func _parse_untyped_value(input: Variant) -> Variant:
@@ -322,7 +340,7 @@ static func _parse_rectangle(input: Variant, target_type: int) -> Dictionary:
 	if input is Array and input.size() == numbers_per_part * 2:
 		position = input.slice(0, numbers_per_part)
 		size = input.slice(numbers_per_part)
-	elif input is Array and input.size() == 2:
+	elif input is Array and input.size() == 2 and not input.any(func(part: Variant) -> bool: return part is int or part is float):
 		position = input[0]
 		size = input[1]
 	elif input is Dictionary and input.has("size"):

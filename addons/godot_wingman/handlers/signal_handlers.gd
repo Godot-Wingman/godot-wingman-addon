@@ -200,8 +200,10 @@ func _add_method_to_script(target: Node, method_name: String, signal_arguments: 
 		return write_problem
 	var check: Dictionary = await script_handlers.check_script(script_path)
 	if not check["valid"]:
-		script_handlers.write_script_source(script_path, original_source_code)
-		await script_handlers.check_script(script_path)
+		# Not when another edit was written meanwhile: it would be lost.
+		if FileAccess.get_file_as_string(script_path) == source_code:
+			script_handlers.write_script_source(script_path, original_source_code)
+			await script_handlers.check_script(script_path)
 		return WingmanError.new("SCRIPT_HAS_ERRORS", "'%s' has errors, so '%s' was not added to it: %s" % [script_path, method_name, JSON.stringify(check["problems"])], "Fix the script with edit_script first.")
 	return null
 

@@ -48,5 +48,9 @@ func get_viewport() -> Viewport:
 	return root
 
 
+func get_nodes_in_group(group: StringName) -> Array[Node]:
+	return tree.get_nodes_in_group(group)
+
+
 func get_output_lines() -> PackedStringArray:
 	return _output_lines

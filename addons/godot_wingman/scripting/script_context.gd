@@ -43,5 +43,9 @@ func get_node_or_null(node_path: NodePath) -> Node:
 	return node(String(node_path))
 
 
+func get_nodes_in_group(group: StringName) -> Array[Node]:
+	return tree.get_nodes_in_group(group)
+
+
 func get_output_lines() -> PackedStringArray:
 	return _output_lines

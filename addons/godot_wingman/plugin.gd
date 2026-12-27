@@ -41,6 +41,7 @@ const HANDLER_GROUP_SCRIPTS: Array[Script] = [
 const GameDebuggerBridge := preload("bridge/game_debugger_bridge.gd")
 const ExportFilter := preload("bridge/export_filter.gd")
 const WingmanSession := preload("session/wingman_session.gd")
+const OpenSceneSnapshots := preload("session/open_scene_snapshots.gd")
 const WingmanDock := preload("ui/wingman_dock.gd")
 const TelemetryConsent := preload("ui/telemetry_consent.gd")
 
@@ -126,6 +127,8 @@ func _enter_tree() -> void:
 	)
 	_bridge_server.take_notices = _session.take_notices
 	scene_changed.connect(_on_scene_changed)
+	scene_saved.connect(OpenSceneSnapshots.remember_file)
+	OpenSceneSnapshots.remember_opened_files()
 	if DisplayServer.get_name() != "headless":
 		_dock = WingmanDock.new(_session, context.addon_version)
 		# A tab next to the Inspector: the chat is tall and narrow, and the bottom panel is
@@ -300,6 +303,7 @@ func _collect_editor_information(addon_version: String) -> Dictionary:
 
 
 func _on_scene_changed(_scene_root: Node) -> void:
+	OpenSceneSnapshots.remember_opened_files()
 	if _session != null:
 		_session.on_scene_changed()
 

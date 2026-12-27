@@ -415,7 +415,7 @@ func _build_privacy_page() -> Control:
 	page.add_child(_telemetry_hint)
 	_error_reasons_box = CheckBox.new()
 	_error_reasons_box.text = "Also share why tools failed"
-	_error_reasons_box.toggled.connect(func(is_on: bool) -> void: TelemetryConsent.write_choice(true, is_on))
+	_error_reasons_box.toggled.connect(func(is_on: bool) -> void: TelemetryConsent.write_choice(TelemetryConsent.read_choice() == TelemetryConsent.Choice.YES, is_on))
 	page.add_child(_error_reasons_box)
 	page.add_child(PanelStyle.make_hint(ERROR_REASONS_TEXT))
 	var details_link := PanelStyle.make_link("Exactly what is sent", func() -> void: OS.shell_open(TELEMETRY_PAGE))

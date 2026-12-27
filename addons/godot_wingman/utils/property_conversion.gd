@@ -87,6 +87,11 @@ static func _convert_for_property(object: Object, property_path: String, input: 
 	if property_type == TYPE_OBJECT and int(property_information.get("hint", 0)) in [PROPERTY_HINT_RESOURCE_TYPE, PROPERTY_HINT_NODE_TYPE]:
 		# The accepted classes are in the hint, for example "Texture2D" or "Label".
 		property_class = String(property_information.get("hint_string", ""))
+	if property_type in [TYPE_ARRAY, TYPE_DICTIONARY] and input is String:
+		# JSON as text goes the same way as real JSON.
+		var parser := JSON.new()
+		if parser.parse(input) == OK and typeof(parser.data) == property_type:
+			input = parser.data
 	if property_type == TYPE_ARRAY and input is Array:
 		return _convert_typed_array(property_information, input, object.get(property_path), scene_root)
 	if property_type == TYPE_OBJECT and object is Node and input is String and (input.begins_with("../") or input.begins_with("./")):
@@ -126,51 +131,88 @@ static func _describe_missing_property(object: Object, property_path: String) ->
 
 
 ## The number of a choice given by its name: "Center", "center", "HORIZONTAL_ALIGNMENT_CENTER",
-## "Control.SIZE_EXPAND_FILL", or a list of names for flags. Empty when `input` is no name.
+## "Control.SIZE_EXPAND_FILL". Several names, in a list or as "Fill, Expand" or "SIZE_FILL | SIZE_EXPAND",
+## for flags. Empty when `input` is no name.
 static func _read_choice(object: Object, property_information: Dictionary, input: Variant) -> Dictionary:
-	if input is Array and int(property_information["hint"]) == PROPERTY_HINT_FLAGS:
+	var is_flags := int(property_information["hint"]) == PROPERTY_HINT_FLAGS
+	if is_flags and input is String and (input.contains("|") or input.contains(",")):
+		input = Array(input.replace("|", ",").split(",", false))
+	if is_flags and input is Array:
 		var flags := 0
 		for flag_name: Variant in input:
-			var flag := _read_choice(object, property_information, flag_name) if flag_name is String else {"ok": true, "value": int(flag_name)}
-			if not flag.get("ok", false):
+			if not (flag_name is String or flag_name is int or flag_name is float):
+				return {"ok": false, "error": "%s is not one of the choices." % JSON.stringify(flag_name)}
+			var is_name: bool = flag_name is String and not flag_name.strip_edges().is_valid_float()
+			var flag := _read_choice(object, property_information, flag_name) if is_name else {"ok": true, "value": int(flag_name)}
+			if not flag["ok"]:
 				return flag
 			flags |= int(flag["value"])
 		return {"ok": true, "value": flags}
 	if not input is String or input.is_valid_float():
 		return {}
-	var constant_name: String = input.get_slice(".", input.get_slice_count(".") - 1).strip_edges()
-	if ClassDB.class_has_integer_constant(object.get_class(), constant_name):
-		return {"ok": true, "value": ClassDB.class_get_integer_constant(object.get_class(), constant_name)}
 
-	var is_flags := int(property_information["hint"]) == PROPERTY_HINT_FLAGS
-	var wanted_name := _simplify_name(constant_name)
+	var enum_name := _find_enum_of_property(object, String(property_information["name"]))
 	var values_by_name := {}
-	var option_names := PackedStringArray()
 	var next_value := 1 if is_flags else 0
 	for option in String(property_information.get("hint_string", "")).split(",", false):
-		var option_name := option.get_slice(":", 0)
 		if option.contains(":"):
 			next_value = option.get_slice(":", 1).to_int()
-		values_by_name[_simplify_name(option_name)] = next_value
-		option_names.append(option_name)
+		values_by_name[option.get_slice(":", 0)] = next_value
 		next_value = next_value * 2 if is_flags else next_value + 1
-	if values_by_name.has(wanted_name):
-		return {"ok": true, "value": values_by_name[wanted_name]}
-	# "HORIZONTAL_ALIGNMENT_CENTER" for "Center", and "center" for "PresetCenter". The longest name
-	# wins, and two that fit equally are not guessed.
-	var fitting_names := values_by_name.keys().filter(func(name: String) -> bool: return name != "" and wanted_name.ends_with(name))
-	fitting_names.sort_custom(func(first: String, second: String) -> bool: return first.length() > second.length())
-	if fitting_names.is_empty() and wanted_name != "":
-		fitting_names = values_by_name.keys().filter(func(name: String) -> bool: return name.ends_with(wanted_name))
-		if fitting_names.size() > 1:
-			fitting_names.clear()
-	if fitting_names.is_empty():
-		return {"ok": false, "error": "'%s' is not one of the choices: %s." % [input, ", ".join(option_names)]}
-	return {"ok": true, "value": values_by_name[fitting_names[0]]}
+	var option_names := ", ".join(PackedStringArray(values_by_name.keys()))
+	if enum_name != "":
+		for constant_name in ClassDB.class_get_enum_constants(object.get_class(), enum_name):
+			values_by_name[constant_name] = ClassDB.class_get_integer_constant(object.get_class(), constant_name)
+
+	var given_name: String = input.get_slice(".", input.get_slice_count(".") - 1).strip_edges()
+	for name: String in values_by_name:
+		if "".join(_split_words(name)) == "".join(_split_words(given_name)):
+			return {"ok": true, "value": values_by_name[name]}
+	# Without the words that only say which choice it is: "HORIZONTAL_ALIGNMENT_CENTER" is "Center",
+	# and "bottom_center" is "PresetCenterBottom". Every other word has to be there.
+	var known_words := _split_words(String(property_information["name"])) + _split_words(enum_name)
+	var wanted_words := _keep_telling_words(given_name, known_words)
+	var fitting_values := {}
+	var values_by_word := {}
+	for name: String in values_by_name:
+		var words := _keep_telling_words(name, known_words)
+		if not wanted_words.is_empty() and (words == wanted_words or "".join(words) == "".join(wanted_words)):
+			fitting_values[values_by_name[name]] = true
+		if words.size() == 1:
+			values_by_word[words[0]] = values_by_name[name]
+	if fitting_values.size() == 1:
+		return {"ok": true, "value": fitting_values.keys()[0]}
+	if is_flags and not wanted_words.is_empty() and Array(wanted_words).all(func(word: String) -> bool: return values_by_word.has(word)):
+		var flags := 0
+		for word in wanted_words:
+			flags |= int(values_by_word[word])  # "expand_fill"
+		return {"ok": true, "value": flags}
+	return {"ok": false, "error": "'%s' is not one of the choices: %s." % [input, option_names]}
 
 
-static func _simplify_name(name: String) -> String:
-	return RegEx.create_from_string("[^a-z0-9]").sub(name.to_lower(), "", true)
+## The words of a name in alphabetical order, without those in `known_words`.
+static func _keep_telling_words(name: String, known_words: PackedStringArray) -> PackedStringArray:
+	var telling_words := PackedStringArray()
+	for word in _split_words(name):
+		if not known_words.has(word):
+			telling_words.append(word)
+	telling_words.sort()
+	return telling_words
+
+
+## "PresetCenterTop", "Center Top" and "CENTER_TOP" as words in small letters.
+static func _split_words(name: String) -> PackedStringArray:
+	var separated_name := RegEx.create_from_string("([a-z0-9])([A-Z])").sub(name, "$1 $2", true)
+	return RegEx.create_from_string("[^a-z0-9]+").sub(separated_name.to_lower(), " ", true).split(" ", false)
+
+
+## The enum a property of Godot takes ("MouseFilter"), which only its getter tells. "" when unknown.
+static func _find_enum_of_property(object: Object, property_name: String) -> String:
+	var getter_name := ClassDB.class_get_property_getter(object.get_class(), property_name)
+	for method in ClassDB.class_get_method_list(object.get_class()):
+		if method["name"] == getter_name:
+			return String(method["return"]["class_name"]).get_slice(".", 1)
+	return ""
 
 
 ## Follows a path like "shape:radius" or "position:x" to its last part. Returns {"holder", "name"},
@@ -222,7 +264,7 @@ static func _convert_typed_array(property_information: Dictionary, input: Array,
 				if type_string(candidate_type) == hint_string:
 					item_type = candidate_type as Variant.Type
 	if item_type == TYPE_NIL or item_type == TYPE_ARRAY:
-		return {"ok": true, "value": input}
+		return {"ok": true, "value": ValueCodec.parse_plain_value(input)}
 	var conversion := ValueCodec.parse_items(input, item_type, item_class if item_type == TYPE_OBJECT else "", scene_root)
 	if not conversion["ok"]:
 		return conversion

@@ -94,14 +94,17 @@ func _edit_script(params: Dictionary) -> Variant:
 		return edit_outcome
 	var new_source_code: String = edit_outcome["source"]
 
-	var write_result: Variant = write_script_source(script_path, new_source_code.replace("\n", "\r\n") if has_windows_line_endings else new_source_code)
+	var written_source_code := new_source_code.replace("\n", "\r\n") if has_windows_line_endings else new_source_code
+	var write_result: Variant = write_script_source(script_path, written_source_code)
 	if write_result is WingmanError:
 		return write_result
 	var result := {"edited": script_path, "total_lines": new_source_code.count("\n") + 1}
 	if not edit_outcome["adapted"].is_empty():
 		result["adapted"] = edit_outcome["adapted"]
 	result.merge(await check_script(script_path))
-	if bool(params.get("revert_on_error", false)) and result.get("valid", true) == false:
+	# Not when another edit was written while this one was checked: it would be lost.
+	var is_still_mine := FileAccess.get_file_as_string(script_path) == written_source_code
+	if bool(params.get("revert_on_error", false)) and result.get("valid", true) == false and is_still_mine:
 		var revert_result: Variant = write_script_source(script_path, original_source_code)
 		if revert_result is WingmanError:
 			return revert_result
@@ -212,17 +215,22 @@ func _update_open_script_editors(script_path: String, source_code: String) -> vo
 func check_script(script_path: String) -> Dictionary:
 	OutsideChanges.refresh_script(script_path)
 	var check := _parse_script(script_path)
-	if check.get("valid", true) or not _is_class_unknown(check["problems"]):
+	var unknown_classes := _find_unknown_classes(check.get("problems", []))
+	if check.get("valid", true) or unknown_classes.is_empty():
 		return check
-	await OutsideChanges.scan_project(_context.get_scene_tree())
+	await OutsideChanges.find_new_classes(unknown_classes, _context.get_scene_tree())
 	return _parse_script(script_path)
 
 
-func _is_class_unknown(problems: Array) -> bool:
+func _find_unknown_classes(problems: Array) -> PackedStringArray:
 	# A class name starts with a capital letter; other unknown names are not new files.
-	var unknown_class := RegEx.create_from_string("Could not find (type|base class)|Identifier \"[A-Z]\\w*\" not declared")
-	return problems.any(func(problem: Variant) -> bool:
-		return problem is Dictionary and unknown_class.search(String(problem.get("message", ""))) != null)
+	var unknown_class := RegEx.create_from_string("(?:Could not find (?:type|base class)|Identifier) \"([A-Z]\\w*)\"")
+	var class_names := PackedStringArray()
+	for problem: Variant in problems:
+		var found := unknown_class.search(String(problem.get("message", ""))) if problem is Dictionary else null
+		if found != null:
+			class_names.append(found.get_string(1))
+	return class_names
 
 
 func _parse_script(script_path: String) -> Dictionary:

@@ -49,11 +49,11 @@ func find_node_in_edited_scene(node_path: String) -> Variant:
 	if scene_root == null:
 		return WingmanError.new("NO_OPEN_SCENE", "No scene is open in the editor.", "Open a scene first.")
 	var found_node := NodeSearch.find_node(scene_root, node_path)
-	if found_node == null and OutsideChanges.has_node_in_file(scene_root, node_path):
+	if found_node == null and OpenSceneSnapshots.is_file_new(scene_root.scene_file_path) and OutsideChanges.has_node_in_file(scene_root, node_path):
 		return WingmanError.new(
 			"SCENE_CHANGED_OUTSIDE",
-			"The file '%s' has a node at '%s', but the scene open in the editor does not. Either the file was changed outside Godot, or the node was deleted here and the scene is not saved yet." % [scene_root.scene_file_path, node_path],
-			"If the file is right, call open_scene with this path and discard_changes: true, then repeat the call. Do not call save_scene before that: it would write the old scene over the file."
+			"The file '%s' has a node at '%s', but the scene open in the editor does not: the file was changed outside Godot." % [scene_root.scene_file_path, node_path],
+			"Call open_scene with this path to load a changed file, then repeat the call. If the node is still missing, the open scene has unsaved changes: close_scene with discard_changes: true loses them, so ask the person first. save_scene would write the open scene over the file."
 		)
 	if found_node == null:
 		var similar_paths := NodeSearch.find_similar_node_paths(scene_root, node_path)

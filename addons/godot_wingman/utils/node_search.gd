@@ -12,8 +12,16 @@ const MINIMUM_PARTIAL_NAME_LENGTH := 3
 static func find_node(scene_root: Node, node_path: String) -> Node:
 	if node_path == "" or node_path == ".":
 		return scene_root
-	var plain_path := node_path.trim_prefix("./").trim_prefix("/root/")
-	if plain_path == "" or plain_path.begins_with("/"):
+	if node_path.begins_with("/"):
+		# From the top of the tree, so the first name is the root itself and never a child.
+		var absolute_path := node_path.trim_prefix("/root/")
+		if absolute_path == String(scene_root.name):
+			return scene_root
+		if absolute_path.begins_with(String(scene_root.name) + "/"):
+			return scene_root.get_node_or_null(NodePath(absolute_path.trim_prefix(String(scene_root.name) + "/")))
+		return scene_root.get_node_or_null(NodePath(absolute_path)) if not absolute_path.begins_with("/") else null
+	var plain_path := node_path.trim_prefix("./")
+	if plain_path == "":
 		return null
 	var found_node := scene_root.get_node_or_null(NodePath(plain_path))
 	if found_node != null:

@@ -10,6 +10,8 @@ const WingmanError := preload("wingman_error.gd")
 
 const CLOSEST_LINE_SIMILARITY := 0.6
 const LINES_AROUND_CLOSEST := 3
+## How many spaces AIs use for one level.
+const SPACE_INDENTS := [4, 2, 3, 8]
 
 
 ## Applies the edit in `params` to `source_code` (lines end with "\n"). Returns
@@ -19,16 +21,24 @@ const LINES_AROUND_CLOSEST := 3
 ## Empty `content` empties the file only when no other field is there at all.
 static func apply(source_code: String, params: Dictionary, script_path: String) -> Variant:
 	var edits: Array = params.get("edits") if params.get("edits") is Array else []
+	var old_text := _read_text(params, "old_text")
+	var content := _read_text(params, "content")
+	var has_lines: bool = params.get("start_line") != null and int(params["start_line"]) != 0
+	var is_repeated: bool = not edits.is_empty() and edits[0] is Dictionary and _read_text(edits[0], "old_text") == old_text
+	var ways := [not edits.is_empty(), old_text != "" and not is_repeated, content != "", has_lines and old_text == "" and _read_text(params, "new_text") != ""]
+	if ways.count(true) > 1:
+		return WingmanError.new("SEVERAL_WAYS_TO_EDIT", "The call has several kinds of edits, so it is not clear which one is meant. Nothing was changed.", "Pass only one of: old_text + new_text, edits, start_line + end_line + new_text, or content. Several replacements go in edits.")
 	if not edits.is_empty():
 		return _replace_several(source_code, edits, script_path)
-	if _read_text(params, "old_text") != "":
+	if old_text != "":
 		return _replace_text(source_code, params, script_path)
-	if params.get("start_line") != null and int(params["start_line"]) != 0:
-		return _replace_lines(source_code, params)
-	var content := _read_text(params, "content")
-	var other_fields := ["edits", "old_text", "new_text", "start_line", "end_line"].filter(func(field: String) -> bool: return params.get(field) != null)
-	if content != "" or (params.get("content") != null and other_fields.is_empty()):
+	if content != "":
 		return {"source": content, "adapted": []}
+	if has_lines:
+		return _replace_lines(source_code, params)
+	var other_fields := ["edits", "old_text", "new_text", "start_line", "end_line"].filter(func(field: String) -> bool: return params.get(field) != null)
+	if params.get("content") != null and other_fields.is_empty():
+		return {"source": "", "adapted": []}
 	return WingmanError.new("NOTHING_TO_EDIT", "Nothing says what to change.", "Pass old_text + new_text, edits (several of them), start_line + end_line + new_text, or content.")
 
 
@@ -56,10 +66,10 @@ static func _replace_text(source_code: String, edit: Dictionary, script_path: St
 	if occurrence_count > 1 and not bool(edit.get("replace_all", false)):
 		return WingmanError.new("TEXT_NOT_UNIQUE", "old_text appears %d times." % occurrence_count, "Include more surrounding lines to make it unique, or pass replace_all: true.")
 	if occurrence_count > 0:
-		var indented_text := _indent_like(new_text, source_code)
+		var indented_text := _indent_like(new_text, source_code, source_code.find(old_text)) if occurrence_count == 1 else new_text
 		return {
 			"source": source_code.replace(old_text, indented_text),
-			"adapted": [] if indented_text == new_text else ["new_text was indented with tabs, like the file"],
+			"adapted": [] if indented_text == new_text else ["new_text was indented like the file"],
 		}
 	var similar_place := _find_similar_place(source_code, old_text, new_text)
 	if similar_place.is_empty():
@@ -78,10 +88,11 @@ static func _replace_lines(source_code: String, params: Dictionary) -> Variant:
 	if first_line < 1 or last_line < first_line - 1 or last_line > lines.size():
 		return WingmanError.new("INVALID_RANGE", "Lines %d-%d are outside the file (%d lines)." % [first_line, last_line, lines.size()], "The file may have changed since you read it: read it again with read_script.")
 	var new_text := _read_text(params, "new_text")
-	var indented_text := _indent_like(new_text, source_code)
+	var line_start := "\n".join(lines.slice(0, first_line - 1)).length() + (1 if first_line > 1 else 0)
+	var indented_text := _indent_like(new_text, source_code, line_start)
 	return {
 		"source": "\n".join(lines.slice(0, first_line - 1) + indented_text.split("\n") + lines.slice(last_line)),
-		"adapted": [] if indented_text == new_text else ["new_text was indented with tabs, like the file"],
+		"adapted": [] if indented_text == new_text else ["new_text was indented like the file"],
 	}
 
 
@@ -94,28 +105,42 @@ static func _read_text(fields: Dictionary, name: String) -> String:
 ## The only place that is the same apart from line numbers, indentation characters and spaces at the
 ## end of lines: {"start", "length", "new_text", "adapted"}. Empty when there is none or several.
 static func _find_similar_place(source_code: String, old_text: String, new_text: String) -> Dictionary:
-	var adapted: Array[String] = []
+	# First as it is: "1: x" is also how a match branch and a dictionary look.
+	var place := _find_place_with_other_spaces(source_code, old_text, new_text)
+	if not place.is_empty():
+		return place
 	var plain_old_text := _remove_line_numbers(old_text)
-	if plain_old_text != old_text:
-		adapted.append("the line numbers in old_text were left out")
-		new_text = _remove_line_numbers(new_text)
-		if source_code.count(plain_old_text) == 1:
-			return {"start": source_code.find(plain_old_text), "length": plain_old_text.length(), "new_text": _indent_like(new_text, source_code), "adapted": adapted}
+	if plain_old_text == old_text:
+		return {}
+	place = _find_place_with_other_spaces(source_code, plain_old_text, _remove_line_numbers(new_text))
+	if place.is_empty():
+		return {}
+	var copied_number := RegEx.create_from_string("^\\s*(\\d+):").search(old_text)
+	if copied_number != null and copied_number.get_string(1).to_int() != source_code.left(place["start"]).count("\n") + 1:
+		return {}
+	place["adapted"].push_front("the line numbers in old_text were left out")
+	return place
 
+
+static func _find_place_with_other_spaces(source_code: String, plain_old_text: String, new_text: String) -> Dictionary:
+	var adapted: Array[String] = []
 	var ends_with_newline := plain_old_text.ends_with("\n")
 	var wanted_lines := plain_old_text.trim_suffix("\n").split("\n")
-	var wanted_indent := _find_space_indent(plain_old_text + "\n" + new_text)
-	var wanted_shapes := _describe_lines(wanted_lines, wanted_indent)
-	if "".join(wanted_shapes).strip_edges() == "":
+	if plain_old_text.strip_edges() == "":
 		return {}
 	var source_lines := source_code.split("\n")
 	var source_shapes := _describe_lines(source_lines, _find_space_indent(source_code))
 	var found_line := -1
-	for line_index in source_lines.size() - wanted_lines.size() + 1:
-		if source_shapes.slice(line_index, line_index + wanted_shapes.size()) == wanted_shapes:
-			if found_line >= 0:
-				return {}
-			found_line = line_index
+	var found_indent := 0
+	for space_indent: int in SPACE_INDENTS:
+		var wanted_shapes := _describe_lines(wanted_lines, space_indent)
+		for line_index in source_lines.size() - wanted_lines.size() + 1:
+			if source_shapes.slice(line_index, line_index + wanted_shapes.size()) == wanted_shapes:
+				if found_line >= 0 and found_line != line_index:
+					return {}
+				if found_line < 0:
+					found_indent = space_indent
+				found_line = line_index
 	if found_line < 0:
 		return {}
 
@@ -125,8 +150,11 @@ static func _find_similar_place(source_code: String, old_text: String, new_text:
 	var length := "\n".join(source_lines.slice(found_line, found_line + wanted_lines.size())).length()
 	if ends_with_newline and start + length < source_code.length():
 		length += 1
-	adapted.append("old_text differed from the file only in spaces and tabs")
-	return {"start": start, "length": length, "new_text": _indent_like(new_text, source_code, wanted_indent), "adapted": adapted}
+	if source_code.substr(start, length) != plain_old_text:
+		adapted.append("old_text differed from the file only in spaces and tabs")
+	# The indentation of old_text says how many spaces a level is, when it has any.
+	var known_indent := found_indent if RegEx.create_from_string("(?m)^ +\\S").search(plain_old_text) != null else 0
+	return {"start": start, "length": length, "new_text": _indent_like(new_text, source_code, start, known_indent), "adapted": adapted}
 
 
 ## Lines as "how deep|text", so that tabs and spaces can be compared.
@@ -172,24 +200,72 @@ static func _find_space_indent(text: String) -> int:
 	return smallest if smallest > 0 else 4
 
 
-## `text` with tabs where the file uses tabs and the text only spaces: Godot does not accept both in
-## one file. Text with a multi-line string is left alone, because the spaces may belong to it.
-static func _indent_like(text: String, source_code: String, space_indent := 0) -> String:
+## `text` with tabs where the file uses tabs and the text only spaces, or the other way around: Godot
+## does not accept both in one file. The text goes to `start` in the file. Left alone inside or with a
+## multi-line string, because the spaces may belong to it, and when it is not clear how deep a line is
+## meant: Godot then says that the file mixes tabs and spaces, which is better than code that silently
+## left its block.
+static func _indent_like(text: String, source_code: String, start: int, space_indent := 0) -> String:
 	var file_uses_tabs := RegEx.create_from_string("(?m)^\\t").search(source_code) != null
 	var file_uses_spaces := RegEx.create_from_string("(?m)^ +\\S").search(source_code) != null
 	var text_uses_tabs := RegEx.create_from_string("(?m)^ *\\t").search(text) != null
-	if not file_uses_tabs or file_uses_spaces or text_uses_tabs or text.contains("\"\"\"") or text.contains("'''"):
+	var code_before := source_code.left(start)
+	for quotes: String in ["\"\"\"", "'''"]:
+		if text.contains(quotes) or code_before.count(quotes) % 2 == 1:
+			return text
+	if file_uses_tabs == file_uses_spaces or text_uses_tabs == file_uses_tabs:
 		return text
-	if space_indent == 0:
-		space_indent = _find_space_indent(text)
 	var lines := text.split("\n")
-	for line_index in lines.size():
+	# In the middle of a line, spaces at the beginning of the text are not indentation.
+	var begins_inside_line := start > 0 and source_code[start - 1] != "\n"
+	if file_uses_spaces:
+		var spaces := " ".repeat(_find_space_indent(source_code))
+		for line_index in range(1 if begins_inside_line else 0, lines.size()):
+			var tab_count := lines[line_index].length() - lines[line_index].lstrip("\t").length()
+			lines[line_index] = spaces.repeat(tab_count) + lines[line_index].substr(tab_count)
+		return "\n".join(lines)
+	if space_indent == 0:
+		space_indent = _find_meant_indent(text, source_code, start)
+	if space_indent == 0:
+		return text
+	for line_index in range(1 if begins_inside_line else 0, lines.size()):
 		var line := lines[line_index]
 		var space_count := line.length() - line.lstrip(" ").length()
 		if space_count % space_indent != 0:
 			return text  # Lined up by hand; tabs would change what it means.
 		lines[line_index] = "\t".repeat(space_count / space_indent) + line.substr(space_count)
 	return "\n".join(lines)
+
+
+## How many spaces one level is in `text`, judged by the depth of the place it goes to. 0 when no way
+## or more than one way of reading it makes sense.
+static func _find_meant_indent(text: String, source_code: String, start: int) -> int:
+	var line_start := source_code.rfind("\n", start - 1) + 1 if start > 0 else 0
+	var place_line := source_code.substr(line_start).get_slice("\n", 0)
+	var place_depth := place_line.length() - place_line.lstrip("\t").length()
+	# In the middle of a line the first line of the text has no indentation of its own.
+	var begins_inside_line := start > line_start
+	var fitting_indents := SPACE_INDENTS.filter(func(space_indent: int) -> bool:
+		var previous_depth := place_depth
+		var may_go_deeper := false
+		var is_first := true
+		for line in text.split("\n"):
+			if line.strip_edges() == "":
+				continue
+			var space_count := line.length() - line.lstrip(" ").length()
+			var depth := space_count / space_indent
+			if is_first:
+				if not begins_inside_line and (space_count % space_indent != 0 or depth != place_depth):
+					return false
+				is_first = false
+				depth = place_depth
+			elif space_count % space_indent != 0 or depth > previous_depth + (1 if may_go_deeper else 0):
+				return false
+			previous_depth = depth
+			var code := line.get_slice("#", 0).strip_edges()
+			may_go_deeper = code == "" or code[-1] in [":", "(", "[", "{", ",", "\\"]
+		return true)
+	return fitting_indents[0] if fitting_indents.size() == 1 else 0
 
 #endregion
 
