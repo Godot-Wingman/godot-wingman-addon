@@ -34,11 +34,12 @@ func _create_resource(params: Dictionary) -> Variant:
 
 	var resource: Resource = ClassDB.instantiate(resource_type)
 	var scene_root: Node = _context.get_edited_scene_root()
-	var initial_properties: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
+	var given_properties: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
+	var initial_properties := PropertyEditing.clean_property_names(resource, given_properties)
 	for property_path in initial_properties:
 		var conversion := PropertyEditing.convert_for_property(resource, String(property_path), initial_properties[property_path], scene_root)
 		if not conversion["ok"]:
-			return WingmanError.new("INVALID_PROPERTY", String(conversion["error"]))
+			return WingmanError.new("INVALID_PROPERTY", String(conversion["error"])).with_kind(conversion["kind"])
 		resource.set_indexed(NodePath(String(property_path)), conversion["value"])
 
 	# The place it goes to is checked before anything is written.
@@ -48,7 +49,7 @@ func _create_resource(params: Dictionary) -> Variant:
 			return receiver
 		var assignment_check := PropertyEditing.convert_for_property(receiver, String(params["assign_to"].get("property", "")), resource, scene_root)
 		if not assignment_check["ok"]:
-			return WingmanError.new("INVALID_PROPERTY", String(assignment_check["error"]))
+			return WingmanError.new("INVALID_PROPERTY", String(assignment_check["error"])).with_kind(assignment_check["kind"])
 
 	var result := {"type": resource_type}
 	var save_path := String(params.get("path", ""))
@@ -76,7 +77,7 @@ func _create_resource(params: Dictionary) -> Variant:
 		var property_name := String(assignment.get("property", ""))
 		var outcome := PropertyEditing.set_properties_with_undo(node, {property_name: resource}, _context.get_undo_redo(), scene_root, "Assign %s" % resource_type)
 		if outcome.has("errors"):
-			return WingmanError.new("INVALID_PROPERTY", " ".join(outcome["errors"]))
+			return WingmanError.new("INVALID_PROPERTY", " ".join(outcome["errors"])).with_kind(outcome["kinds"][0])
 		result["assigned_to"] = "%s.%s" % [_context.describe_node_path(node), property_name]
 	return result
 
@@ -112,7 +113,7 @@ func _set_resource_properties(params: Dictionary) -> Variant:
 		resource, params.get("properties", {}), _context.get_undo_redo(), _context.get_edited_scene_root(), "Change %s" % resource.get_class(), is_file
 	)
 	if outcome.has("errors"):
-		return WingmanError.new("INVALID_PROPERTY", "Nothing was changed. " + " ".join(outcome["errors"]))
+		return WingmanError.new("INVALID_PROPERTY", "Nothing was changed. " + " ".join(outcome["errors"])).with_kind(outcome["kinds"][0])
 	# Resource files are saved right away; embedded resources are saved with their scene.
 	if is_file:
 		var save_error := ResourceSaver.save(resource)

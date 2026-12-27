@@ -9,6 +9,8 @@ extends RefCounted
 
 const WingmanError := preload("../utils/wingman_error.gd")
 const ProjectPath := preload("../utils/project_path.gd")
+const SourceEdit := preload("../utils/source_edit.gd")
+const OutsideChanges := preload("../utils/outside_changes.gd")
 
 const SCRIPT_EXTENSIONS := ["gd", "cs"]
 const MAX_READ_LINES := 2000
@@ -37,6 +39,8 @@ func _create_script(params: Dictionary) -> Variant:
 		return WingmanError.new("ALREADY_EXISTS", "'%s' already exists." % script_path, "Change it with edit_script, or pass overwrite: true.")
 
 	var base_type := String(params.get("base_type", "Node"))
+	if base_type == "":
+		base_type = "Node"
 	var source_code := String(params.get("content", ""))
 	if source_code == "":
 		source_code = _make_template(script_path, base_type)
@@ -47,8 +51,8 @@ func _create_script(params: Dictionary) -> Variant:
 		return write_result
 
 	var result := {"created": script_path}
-	result.merge(check_script(script_path))
-	if params.has("attach_to"):
+	result.merge(await check_script(script_path))
+	if String(params.get("attach_to", "")) != "":
 		var attach_result: Variant = _attach_script({"node_path": params["attach_to"], "script_path": script_path})
 		if attach_result is WingmanError:
 			return attach_result
@@ -73,11 +77,11 @@ func _read_script(params: Dictionary) -> Variant:
 	return result
 
 
-## Replaces an exact piece of text, or a range of lines, then checks the script.
+## Replaces pieces of text, a range of lines or everything (utils/source_edit.gd), then checks the script.
 func _edit_script(params: Dictionary) -> Variant:
 	var script_path := String(params.get("path", ""))
 	if not FileAccess.file_exists(script_path):
-		return WingmanError.new("FILE_NOT_FOUND", "No file at '%s'." % script_path)
+		return WingmanError.new("FILE_NOT_FOUND", "No file at '%s'." % script_path, "Write a new script with create_script, or find the right path with list_files.")
 	var path_problem: Variant = _check_script_path(script_path)
 	if path_problem != null:
 		return path_problem
@@ -85,43 +89,24 @@ func _edit_script(params: Dictionary) -> Variant:
 	# Windows line endings are put back at the end; the AI writes and searches with "\n".
 	var has_windows_line_endings := original_source_code.contains("\r\n")
 	var source_code := original_source_code.replace("\r\n", "\n")
-	var new_source_code: String
-
-	if params.has("old_text"):
-		var old_text := String(params["old_text"]).replace("\r\n", "\n")
-		var new_text := String(params.get("new_text", "")).replace("\r\n", "\n")
-		var occurrence_count := source_code.count(old_text)
-		if old_text == "" or occurrence_count == 0:
-			return WingmanError.new("TEXT_NOT_FOUND", "old_text was not found in '%s'." % script_path, "Copy the text exactly, including tabs. Read the script with read_script first.")
-		if occurrence_count > 1 and not bool(params.get("replace_all", false)):
-			return WingmanError.new("TEXT_NOT_UNIQUE", "old_text appears %d times." % occurrence_count, "Include more surrounding lines to make it unique, or pass replace_all: true.")
-		new_source_code = source_code.replace(old_text, new_text)
-	elif params.has("start_line"):
-		var lines := source_code.split("\n")
-		var first_line := int(params["start_line"])
-		var last_line := int(params.get("end_line", first_line))
-		if first_line < 1 or last_line < first_line - 1 or last_line > lines.size():
-			return WingmanError.new("INVALID_RANGE", "Lines %d-%d are outside the file (%d lines)." % [first_line, last_line, lines.size()])
-		var replacement_lines := String(params.get("new_text", "")).replace("\r\n", "\n").split("\n")
-		var kept_before := lines.slice(0, first_line - 1)
-		var kept_after := lines.slice(last_line)
-		new_source_code = "\n".join(kept_before + replacement_lines + kept_after)
-	elif params.has("content"):
-		new_source_code = String(params["content"]).replace("\r\n", "\n")
-	else:
-		return WingmanError.new("NOTHING_TO_EDIT", "Pass old_text + new_text, start_line + end_line + new_text, or content.")
+	var edit_outcome: Variant = SourceEdit.apply(source_code, params, script_path)
+	if edit_outcome is WingmanError:
+		return edit_outcome
+	var new_source_code: String = edit_outcome["source"]
 
 	var write_result: Variant = write_script_source(script_path, new_source_code.replace("\n", "\r\n") if has_windows_line_endings else new_source_code)
 	if write_result is WingmanError:
 		return write_result
 	var result := {"edited": script_path, "total_lines": new_source_code.count("\n") + 1}
-	result.merge(check_script(script_path))
+	if not edit_outcome["adapted"].is_empty():
+		result["adapted"] = edit_outcome["adapted"]
+	result.merge(await check_script(script_path))
 	if bool(params.get("revert_on_error", false)) and result.get("valid", true) == false:
 		var revert_result: Variant = write_script_source(script_path, original_source_code)
 		if revert_result is WingmanError:
 			return revert_result
 		# Reload, so Godot no longer holds the broken code.
-		check_script(script_path)
+		await check_script(script_path)
 		result["total_lines"] = source_code.count("\n") + 1
 		result["reverted"] = true
 	return result
@@ -134,7 +119,7 @@ func _validate_script(params: Dictionary) -> Variant:
 	if not SCRIPT_EXTENSIONS.has(script_path.get_extension()):
 		return WingmanError.new("NOT_A_SCRIPT", "'%s' is not a script." % script_path, "Pass a .gd or .cs file.")
 	var result := {"path": script_path}
-	result.merge(check_script(script_path))
+	result.merge(await check_script(script_path))
 	return result
 
 
@@ -222,8 +207,25 @@ func _update_open_script_editors(script_path: String, source_code: String) -> vo
 			code_editor.tag_saved_version()
 
 
-## Reloads a GDScript and collects the parse errors Godot reports for it.
+## Reloads a GDScript and collects the parse errors Godot reports for it. When it uses a class Godot
+## does not know, the file of that class may be new: then Godot looks for new files first.
 func check_script(script_path: String) -> Dictionary:
+	OutsideChanges.refresh_script(script_path)
+	var check := _parse_script(script_path)
+	if check.get("valid", true) or not _is_class_unknown(check["problems"]):
+		return check
+	await OutsideChanges.scan_project(_context.get_scene_tree())
+	return _parse_script(script_path)
+
+
+func _is_class_unknown(problems: Array) -> bool:
+	# A class name starts with a capital letter; other unknown names are not new files.
+	var unknown_class := RegEx.create_from_string("Could not find (type|base class)|Identifier \"[A-Z]\\w*\" not declared")
+	return problems.any(func(problem: Variant) -> bool:
+		return problem is Dictionary and unknown_class.search(String(problem.get("message", ""))) != null)
+
+
+func _parse_script(script_path: String) -> Dictionary:
 	if script_path.get_extension() != "gd":
 		return {"check": "C# is checked when the project is built (dotnet build or the editor's Build button)."}
 	var first_log_id: int = _context.get_next_log_id()

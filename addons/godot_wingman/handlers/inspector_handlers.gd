@@ -6,6 +6,8 @@ extends RefCounted
 const WingmanError := preload("../utils/wingman_error.gd")
 const ValueCodec := preload("../utils/value_codec.gd")
 const PropertyEditing := preload("../utils/property_editing.gd")
+const OutsideChanges := preload("../utils/outside_changes.gd")
+const ScriptHandlers := preload("script_handlers.gd")
 
 ## Limits for describing a resource inside the list of its node's properties.
 const MAX_RESOURCE_SETTINGS := 12
@@ -32,6 +34,7 @@ func _get_properties(params: Dictionary) -> Variant:
 	var node: Variant = _context.find_node_in_edited_scene(String(params.get("node_path", ".")))
 	if node is WingmanError:
 		return node
+	OutsideChanges.refresh_scripts_of(node)
 	var scene_root: Node = _context.get_edited_scene_root()
 	var include_defaults := bool(params.get("include_defaults", false))
 	var name_filter := String(params.get("filter", "")).to_lower()
@@ -95,13 +98,26 @@ func _set_properties(params: Dictionary) -> Variant:
 	var new_values: Variant = params.get("properties", {})
 	if not new_values is Dictionary or new_values.is_empty():
 		return WingmanError.new("NO_PROPERTIES", "properties must be an object like {\"position\": [100, 50]}.")
+	OutsideChanges.refresh_scripts_of(node)
 	var outcome := PropertyEditing.set_properties_with_undo(
 		node, new_values, _context.get_undo_redo(), _context.get_edited_scene_root(), "Set properties of %s" % node.name
 	)
 	if outcome.has("errors"):
-		return WingmanError.new("INVALID_PROPERTY", "Nothing was changed. " + " ".join(outcome["errors"]))
+		var script_problem: Variant = await _find_script_problem(node, outcome["errors"])
+		return script_problem if script_problem != null else WingmanError.new("INVALID_PROPERTY", "Nothing was changed. " + " ".join(outcome["errors"])).with_kind(outcome["kinds"][0])
 	outcome["node"] = _context.describe_node_path(node)
 	return outcome
+
+
+## A script that does not parse has no variables, so "no such property" would hide the real reason.
+func _find_script_problem(node: Node, errors: Array) -> WingmanError:
+	var script: Script = node.get_script()
+	if script == null or script.resource_path.contains("::") or not errors.any(func(error: String) -> bool: return error.contains("has no property")):
+		return null
+	var check: Dictionary = await ScriptHandlers.new(_context).check_script(script.resource_path)
+	if check.get("valid", true):
+		return null
+	return WingmanError.new("SCRIPT_HAS_ERRORS", "Nothing was changed. Godot cannot parse '%s', the script of %s, so it does not know its variables." % [script.resource_path, node.name], "Fix the script with edit_script first.", check["problems"])
 
 
 func _reset_properties(params: Dictionary) -> Variant:
@@ -112,7 +128,7 @@ func _reset_properties(params: Dictionary) -> Variant:
 	for property_name in params.get("names", []):
 		var place := PropertyEditing.find_sub_property(node, String(property_name))
 		if place.has("error"):
-			return WingmanError.new("INVALID_PROPERTY", String(place["error"]))
+			return WingmanError.new("INVALID_PROPERTY", String(place["error"])).with_kind("no_such_property")
 		# An instance goes back to what its own scene says, like the arrow in the Inspector does.
 		var scene_value: Array = _context.find_value_from_other_scene(node, String(property_name).get_slice(":", 0))
 		if not scene_value.is_empty() and not String(property_name).contains(":"):

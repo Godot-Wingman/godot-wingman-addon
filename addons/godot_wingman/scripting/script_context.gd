@@ -12,6 +12,8 @@ extends RefCounted
 ##   output(x)   - adds a line to the result shown to the AI (print() works too)
 ##   node(path)  - finds a node in the edited scene by its path, or null
 
+const NodeSearch := preload("../utils/node_search.gd")
+
 var editor: EditorInterface
 var scene_root: Node
 var undo_redo: EditorUndoRedoManager
@@ -25,11 +27,20 @@ func output(value: Variant) -> void:
 
 
 func node(node_path: String) -> Node:
-	if scene_root == null:
-		return null
-	if node_path == "" or node_path == ".":
-		return scene_root
-	return scene_root.get_node_or_null(NodePath(node_path))
+	return NodeSearch.find_node(scene_root, node_path) if scene_root != null else null
+
+
+## The names these have inside a node, because AIs write them without thinking.
+func get_tree() -> SceneTree:
+	return tree
+
+
+func get_node(node_path: NodePath) -> Node:
+	return node(String(node_path))
+
+
+func get_node_or_null(node_path: NodePath) -> Node:
+	return node(String(node_path))
 
 
 func get_output_lines() -> PackedStringArray:

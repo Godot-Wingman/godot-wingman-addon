@@ -17,7 +17,12 @@ const IGNORED_WARNINGS: Array[String] = [
 ## `func run():` itself, it becomes the body of run(). Returns the source and how many
 ## lines were added before the AI's first line (to correct error line numbers).
 static func prepare(code: String, base_script_path: String, needs_tool_annotation: bool) -> Dictionary:
+	code = _remove_code_fence(code.replace("\r\n", "\n"))
 	var has_run_function := RegEx.create_from_string("(?m)^func\\s+run\\s*\\(").search(code) != null
+	if not has_run_function and RegEx.create_from_string("(?m)^func\\s+_run\\s*\\(").search(code) != null:
+		# An EditorScript, the way Godot's own documentation shows it.
+		code = code.rstrip("\n") + "\n\nfunc run():\n\t_run()"
+		has_run_function = true
 	var has_extends_line := RegEx.create_from_string("(?m)^extends\\s").search(code) != null
 	var has_tool_annotation := RegEx.create_from_string("(?m)^@tool").search(code) != null
 
@@ -35,12 +40,22 @@ static func prepare(code: String, base_script_path: String, needs_tool_annotatio
 	var body := code
 	if not has_run_function:
 		header_lines.append("func run():")
+		# Godot does not accept tabs and spaces in one file, so the line gets what the code uses.
+		var uses_tabs := RegEx.create_from_string("(?m)^ *\\t").search(code) != null
+		var uses_spaces := RegEx.create_from_string("(?m)^ +\\S").search(code) != null
+		var indentation := "    " if uses_spaces and not uses_tabs else "\t"
 		var indented_lines: Array[String] = []
 		for code_line in code.split("\n"):
-			indented_lines.append("\t" + code_line)
+			indented_lines.append(indentation + code_line)
 		body = "\n".join(indented_lines)
 
 	return {"source": "\n".join(header_lines) + "\n" + body + "\n", "line_offset": header_lines.size()}
+
+
+## Code between ``` lines, as in a chat message.
+static func _remove_code_fence(code: String) -> String:
+	var fence := RegEx.create_from_string("(?s)^\\s*```\\w*\\n(.*?)\\n?```\\s*$").search(code)
+	return fence.get_string(1) if fence != null else code
 
 
 ## Makes log entries about the AI's code easy to read:

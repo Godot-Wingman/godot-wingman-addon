@@ -30,6 +30,20 @@ const LITERAL_CONSTRUCTOR_NAMES := [
 ]
 
 
+const NodeSearch := preload("node_search.gd")
+
+## Values the types have a name for, as in "Vector2.ZERO" or "Color.RED".
+const NAMED_VALUES := {
+	"Vector2.ZERO": Vector2.ZERO, "Vector2.ONE": Vector2.ONE, "Vector2.LEFT": Vector2.LEFT, "Vector2.RIGHT": Vector2.RIGHT,
+	"Vector2.UP": Vector2.UP, "Vector2.DOWN": Vector2.DOWN, "Vector2i.ZERO": Vector2i.ZERO, "Vector2i.ONE": Vector2i.ONE,
+	"Vector3.ZERO": Vector3.ZERO, "Vector3.ONE": Vector3.ONE, "Vector3.LEFT": Vector3.LEFT, "Vector3.RIGHT": Vector3.RIGHT,
+	"Vector3.UP": Vector3.UP, "Vector3.DOWN": Vector3.DOWN, "Vector3.FORWARD": Vector3.FORWARD, "Vector3.BACK": Vector3.BACK,
+	"Vector3i.ZERO": Vector3i.ZERO, "Vector3i.ONE": Vector3i.ONE, "Vector4.ZERO": Vector4.ZERO, "Vector4.ONE": Vector4.ONE,
+	"Quaternion.IDENTITY": Quaternion.IDENTITY, "Basis.IDENTITY": Basis.IDENTITY,
+	"Transform2D.IDENTITY": Transform2D.IDENTITY, "Transform3D.IDENTITY": Transform3D.IDENTITY,
+}
+
+
 ## Turns any Godot value into something JSON.stringify can write.
 ## `scene_root` (optional) makes node paths relative to the edited scene.
 static func to_json_value(value: Variant, scene_root: Node = null, depth: int = 0) -> Variant:
@@ -111,6 +125,11 @@ static func from_json_value(input: Variant, target_type: int, target_class: Stri
 	if target_type == TYPE_NIL:
 		return _success(_parse_untyped_value(input))
 
+	if input is String and not target_type in [TYPE_STRING, TYPE_STRING_NAME, TYPE_NODE_PATH]:
+		var meant_value: Variant = _read_loose_text(input, target_type)
+		if meant_value != null:
+			return _convert_variant(meant_value, target_type, target_class, scene_root) if typeof(meant_value) == target_type else from_json_value(meant_value, target_type, target_class, scene_root)
+
 	if input is String and target_type != TYPE_STRING and _looks_like_godot_literal(input):
 		var literal_value: Variant = str_to_var(input)
 		if literal_value == null:
@@ -130,6 +149,8 @@ static func from_json_value(input: Variant, target_type: int, target_class: Stri
 				return _success(int(input))
 			if input is String and input.is_valid_int():
 				return _success(input.to_int())
+			if input is String and input.is_valid_float() and input.to_float() == floorf(input.to_float()):
+				return _success(int(input.to_float()))
 		TYPE_FLOAT:
 			if input is float or input is int:
 				return _success(float(input))
@@ -147,6 +168,8 @@ static func from_json_value(input: Variant, target_type: int, target_class: Stri
 			return _parse_color(input)
 		TYPE_VECTOR2, TYPE_VECTOR2I, TYPE_VECTOR3, TYPE_VECTOR3I, TYPE_VECTOR4, TYPE_VECTOR4I:
 			return _parse_vector(input, target_type)
+		TYPE_RECT2, TYPE_RECT2I, TYPE_AABB:
+			return _parse_rectangle(input, target_type)
 		TYPE_OBJECT:
 			return _parse_object(input, target_class, scene_root)
 		TYPE_ARRAY:
@@ -195,6 +218,33 @@ static func parse_plain_value(input: Variant) -> Variant:
 			values[key] = parse_plain_value(input[key])
 		return values
 	return input
+
+
+## Text that means a value but is not how Godot writes it: "100, 50", "(100, 50)", "[100, 50]",
+## '{"x": 1, "y": 2}', "Vector2.ZERO", "Color.RED", 'Color("#ff0000")'. Null when it is none of these.
+static func _read_loose_text(text: String, target_type: int) -> Variant:
+	text = text.strip_edges()
+	if text.begins_with("[") or text.begins_with("{"):
+		var parser := JSON.new()
+		return parser.data if parser.parse(text) == OK else null
+	if NAMED_VALUES.has(text):
+		return NAMED_VALUES[text]
+	if text.begins_with("Color."):
+		return _parse_color(text.trim_prefix("Color.")).get("value")
+	var color_text := RegEx.create_from_string("^Color\\(\\s*[\"']([^\"']+)[\"']\\s*(?:,\\s*([0-9.]+)\\s*)?\\)$").search(text)
+	if color_text != null:
+		var color: Variant = _parse_color(color_text.get_string(1)).get("value")
+		if color != null and color_text.get_string(2) != "":
+			color.a = color_text.get_string(2).to_float()
+		return color
+	var is_made_of_numbers := target_type in [
+		TYPE_VECTOR2, TYPE_VECTOR2I, TYPE_VECTOR3, TYPE_VECTOR3I, TYPE_VECTOR4, TYPE_VECTOR4I, TYPE_RECT2, TYPE_RECT2I, TYPE_AABB, TYPE_COLOR,
+	]
+	if is_made_of_numbers and text.contains(","):
+		var numbers := text.trim_prefix("(").trim_suffix(")").split(",")
+		if Array(numbers).all(func(number: String) -> bool: return number.strip_edges().is_valid_float()):
+			return Array(numbers).map(func(number: String) -> float: return number.strip_edges().to_float())
+	return null
 
 
 static func _looks_like_godot_literal(text: String) -> bool:
@@ -260,6 +310,43 @@ static func _parse_vector(input: Variant, target_type: int) -> Dictionary:
 			return _success(Vector4(components[0], components[1], components[2], components[3]))
 		_:
 			return _success(Vector4i(int(components[0]), int(components[1]), int(components[2]), int(components[3])))
+
+
+## [x, y, width, height], [[x, y], [width, height]], {"position", "size"} or {"x", "y", "width", "height"};
+## for an AABB the same with three numbers each.
+static func _parse_rectangle(input: Variant, target_type: int) -> Dictionary:
+	var is_box := target_type == TYPE_AABB
+	var numbers_per_part := 3 if is_box else 2
+	var position: Variant = null
+	var size: Variant = null
+	if input is Array and input.size() == numbers_per_part * 2:
+		position = input.slice(0, numbers_per_part)
+		size = input.slice(numbers_per_part)
+	elif input is Array and input.size() == 2:
+		position = input[0]
+		size = input[1]
+	elif input is Dictionary and input.has("size"):
+		position = input.get("position", 0)
+		size = input["size"]
+	elif input is Dictionary and not is_box and input.has("x") and input.has("y"):
+		position = [input["x"], input["y"]]
+		size = [input.get("width", input.get("w")), input.get("height", input.get("h"))]
+	var part_type := TYPE_VECTOR3 if is_box else TYPE_VECTOR2 if target_type == TYPE_RECT2 else TYPE_VECTOR2I
+	var position_conversion := from_json_value(position, part_type)
+	var size_conversion := from_json_value(size, part_type)
+	if not position_conversion["ok"] or not size_conversion["ok"]:
+		return _failure("Expected a %s, for example %s, but got %s." % [
+			type_string(target_type),
+			'{"position": [0, 0, 0], "size": [1, 1, 1]}' if is_box else '{"position": [0, 0], "size": [16, 16]}',
+			JSON.stringify(input),
+		])
+	match target_type:
+		TYPE_RECT2:
+			return _success(Rect2(position_conversion["value"], size_conversion["value"]))
+		TYPE_RECT2I:
+			return _success(Rect2i(position_conversion["value"], size_conversion["value"]))
+		_:
+			return _success(AABB(position_conversion["value"], size_conversion["value"]))
 
 
 ## The type a property really takes. A few classes announce a plain Array but hold a packed one
@@ -329,6 +416,10 @@ static func _parse_object(input: Variant, target_class: String, scene_root: Node
 		return _success(null)
 	if input is Object:
 		return _check_object_class(input, target_class, "A %s" % input.get_class())
+	if input is Dictionary and input.has("class") and not input.has("type") and not input.has("node"):
+		input = input.duplicate()
+		input["type"] = input["class"]
+		input.erase("class")
 	if input is Dictionary and input.has("type"):
 		return build_resource(input, target_class, scene_root)
 	if input is Dictionary and input.has("node"):
@@ -336,7 +427,7 @@ static func _parse_object(input: Variant, target_class: String, scene_root: Node
 	if not input is String:
 		return _failure("Expected a resource path (\"res://...\"), a node path or null, got %s." % JSON.stringify(input))
 
-	var text: String = input
+	var text: String = input.trim_suffix(".new()")
 	if text.begins_with("res://") or text.begins_with("uid://") or text.begins_with("user://"):
 		if not ResourceLoader.exists(text):
 			return _failure("No resource exists at '%s'." % text)
@@ -353,7 +444,7 @@ static func _parse_object(input: Variant, target_class: String, scene_root: Node
 		return _failure("'%s' is not a resource path or a %s class name." % [text, " or ".join(accepted_classes)])
 
 	if scene_root != null:
-		var node := scene_root if text == "." else scene_root.get_node_or_null(NodePath(text))
+		var node := NodeSearch.find_node(scene_root, text)
 		if node != null:
 			return _check_object_class(node, target_class, "%s is a %s and" % [text, node.get_class()])
 	return _failure("Could not find a node or resource named '%s'." % text)

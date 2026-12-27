@@ -77,7 +77,7 @@ func _add_mesh(params: Dictionary) -> Variant:
 		for property_name in params["mesh_properties"]:
 			var conversion := PropertyEditing.convert_for_property(mesh, String(property_name), params["mesh_properties"][property_name], scene_root)
 			if not conversion["ok"]:
-				return WingmanError.new("INVALID_PROPERTY", String(conversion["error"]))
+				return WingmanError.new("INVALID_PROPERTY", String(conversion["error"])).with_kind(String(conversion.get("kind", "")))
 			mesh.set(String(property_name), conversion["value"])
 
 	if params.has("material"):
@@ -167,7 +167,7 @@ func _setup_environment(params: Dictionary) -> Variant:
 		for property_name in params["environment_properties"]:
 			var conversion := PropertyEditing.convert_for_property(environment, String(property_name), params["environment_properties"][property_name], scene_root)
 			if not conversion["ok"]:
-				return WingmanError.new("INVALID_PROPERTY", String(conversion["error"]))
+				return WingmanError.new("INVALID_PROPERTY", String(conversion["error"])).with_kind(String(conversion.get("kind", "")))
 			environment.set_indexed(NodePath(String(property_name)), conversion["value"])
 
 	var undo_redo: EditorUndoRedoManager = _context.get_undo_redo()

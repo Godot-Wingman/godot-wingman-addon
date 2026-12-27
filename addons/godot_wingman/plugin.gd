@@ -99,6 +99,7 @@ func _enter_tree() -> void:
 	context.session = _session
 	_plan_auto_checkpoint(_get_auto_checkpoint_seconds())
 	var dispatcher := RequestDispatcher.new()
+	dispatcher.log_capture = _log_capture
 	for handler_group_script in HANDLER_GROUP_SCRIPTS:
 		var handler_group: RefCounted = handler_group_script.new(context)
 		handler_group.register_methods(dispatcher)

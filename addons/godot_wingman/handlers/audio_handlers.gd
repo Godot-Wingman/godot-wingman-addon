@@ -110,10 +110,11 @@ func _run_bus_operation(operation: Dictionary) -> Variant:
 				return WingmanError.new("INVALID_EFFECT", "'%s' is not an audio effect class." % effect_type, "Examples: AudioEffectReverb, AudioEffectDelay, AudioEffectLowPassFilter, AudioEffectCompressor, AudioEffectLimiter, AudioEffectChorus, AudioEffectDistortion.")
 			var effect: AudioEffect = ClassDB.instantiate(effect_type)
 			var effect_properties: Dictionary = operation.get("properties", {}) if operation.get("properties") is Dictionary else {}
+			effect_properties = PropertyEditing.clean_property_names(effect, effect_properties)
 			for property_name in effect_properties:
 				var conversion := PropertyEditing.convert_for_property(effect, String(property_name), effect_properties[property_name], null)
 				if not conversion["ok"]:
-					return WingmanError.new("INVALID_PROPERTY", String(conversion["error"]))
+					return WingmanError.new("INVALID_PROPERTY", String(conversion["error"])).with_kind(String(conversion.get("kind", "")))
 				effect.set(String(property_name), conversion["value"])
 			AudioServer.add_bus_effect(bus_index, effect)
 			return "added %s to %s" % [effect_type, bus_name]

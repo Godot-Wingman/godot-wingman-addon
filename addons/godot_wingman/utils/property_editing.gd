@@ -25,23 +25,26 @@ static func add_anchors_preset(undo_redo: EditorUndoRedoManager, control: Contro
 
 ## Sets several properties as one undoable action. Nothing changes if any value is invalid.
 ## `saves_file`: `object` is a resource file, which is written with every step, also by undo.
-## Returns {"changed": {name: new value}}, sometimes with a "note", or {"errors": [...]}.
+## Returns {"changed": {name: new value}}, sometimes with a "note", or {"errors": [...], "kinds": [...]}.
 static func set_properties_with_undo(
 	object: Object, new_values: Dictionary, undo_redo: EditorUndoRedoManager, scene_root: Node, action_name: String, saves_file := false
 ) -> Dictionary:
+	new_values = clean_property_names(object, new_values)
 	# "shape" before "shape:radius", in whatever order they were written.
 	var whole_paths := new_values.keys().filter(func(path: Variant) -> bool: return not String(path).contains(":"))
 	var sub_paths := new_values.keys().filter(func(path: Variant) -> bool: return String(path).contains(":"))
 	var converted_values := {}
 	var errors: Array[String] = []
+	var kinds: Array[String] = []
 	for property_path in whole_paths + sub_paths:
 		var conversion := convert_for_property(object, String(property_path), new_values[property_path], scene_root, converted_values)
 		if conversion["ok"]:
 			converted_values[String(property_path)] = conversion["value"]
 		else:
 			errors.append(String(conversion["error"]))
+			kinds.append(String(conversion.get("kind", "wrong_value")))
 	if not errors.is_empty():
-		return {"errors": errors}
+		return {"errors": errors, "kinds": kinds}
 
 	undo_redo.create_action(action_name, UndoRedo.MERGE_DISABLE, object)
 	# Undo runs in this order too: first what changed inside a value that is new itself, while it

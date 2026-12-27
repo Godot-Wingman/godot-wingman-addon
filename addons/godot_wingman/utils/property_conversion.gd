@@ -30,6 +30,20 @@ static func find_property_information(object: Object, property_path: String) -> 
 	return {}
 
 
+## The same values with the names Godot uses: "position.x" and "shape/radius" become "position:x" and
+## "shape:radius". Names that exist as they are stay ("theme_override_colors/font_color").
+static func clean_property_names(object: Object, values: Dictionary) -> Dictionary:
+	var cleaned_values := {}
+	for given_name in values:
+		var property_path := String(given_name)
+		if not property_path.contains(":") and find_property_information(object, property_path).is_empty():
+			var plain_path := property_path.replace(".", ":").replace("/", ":")
+			if plain_path != property_path and not find_property_information(object, plain_path).is_empty():
+				property_path = plain_path
+		cleaned_values[property_path] = values[given_name]
+	return cleaned_values
+
+
 ## Properties a person can see in the inspector.
 static func list_inspector_properties(object: Object) -> Array[Dictionary]:
 	var properties: Array[Dictionary] = []
@@ -44,12 +58,20 @@ static func list_inspector_properties(object: Object) -> Array[Dictionary]:
 ## Converts a JSON value into the type of the property. `values_set_before` are values of the same
 ## change, so {"shape": "CircleShape2D", "shape:radius": 24} works. Returns {"ok", "value"} or {"ok": false, "error"}.
 static func convert_for_property(object: Object, property_path: String, input: Variant, scene_root: Node, values_set_before := {}) -> Dictionary:
+	var conversion := _convert_for_property(object, property_path, input, scene_root, values_set_before)
+	if not conversion["ok"] and not conversion.has("kind"):
+		var property_information := find_property_information(object, property_path)
+		conversion["kind"] = "wrong_value.%s" % type_string(ValueCodec.get_real_type(object, property_information)) if not property_information.is_empty() else "wrong_value"
+	return conversion
+
+
+static func _convert_for_property(object: Object, property_path: String, input: Variant, scene_root: Node, values_set_before: Dictionary) -> Dictionary:
 	if input == null and property_path.begins_with("theme_override_"):
 		return {"ok": true, "value": null}  # Godot's way to remove an override.
 	if property_path.contains(":"):
 		var place := find_sub_property(object, property_path, values_set_before)
 		if place.has("error"):
-			return {"ok": false, "error": place["error"]}
+			return {"ok": false, "kind": "no_such_property", "error": place["error"]}
 		if place["holder"] is Object:
 			return convert_for_property(place["holder"], place["name"], input, scene_root)
 		return ValueCodec.from_json_value(input, typeof(place["value"]), "", scene_root)
@@ -58,7 +80,7 @@ static func convert_for_property(object: Object, property_path: String, input: V
 	if property_information.is_empty():
 		if property_path.begins_with("metadata/"):
 			return ValueCodec.from_json_value(input, TYPE_NIL, "", scene_root)
-		return {"ok": false, "error": "%s has no property '%s'.%s" % [object.get_class(), property_path, suggest_property_names(object, property_path)]}
+		return {"ok": false, "kind": _name_missing_property_kind(object, property_path), "error": _describe_missing_property(object, property_path)}
 
 	var property_type := ValueCodec.get_real_type(object, property_information)
 	var property_class := String(property_information.get("class_name", ""))
@@ -67,7 +89,88 @@ static func convert_for_property(object: Object, property_path: String, input: V
 		property_class = String(property_information.get("hint_string", ""))
 	if property_type == TYPE_ARRAY and input is Array:
 		return _convert_typed_array(property_information, input, object.get(property_path), scene_root)
-	return ValueCodec.from_json_value(input, property_type, property_class, scene_root)
+	if property_type == TYPE_OBJECT and object is Node and input is String and (input.begins_with("../") or input.begins_with("./")):
+		# As get_node() in a script of this node would read it.
+		var relative_node: Node = object.get_node_or_null(NodePath(input)) if object.is_inside_tree() else null
+		if relative_node != null:
+			return _name_property(ValueCodec.from_json_value(relative_node, property_type, property_class, scene_root), property_path)
+	if property_type == TYPE_INT and int(property_information.get("hint", 0)) in [PROPERTY_HINT_ENUM, PROPERTY_HINT_FLAGS]:
+		var choice := _read_choice(object, property_information, input)
+		if not choice.is_empty():
+			return _name_property(choice, property_path)
+	return _name_property(ValueCodec.from_json_value(input, property_type, property_class, scene_root), property_path)
+
+
+## An error that says which property it is about: several are often set at once.
+static func _name_property(conversion: Dictionary, property_path: String) -> Dictionary:
+	if not conversion["ok"]:
+		conversion["error"] = "%s: %s" % [property_path, conversion["error"]]
+	return conversion
+
+
+## For the usage counts: only classes of Godot itself are named, not those of a project or an extension.
+static func _name_missing_property_kind(object: Object, property_path: String) -> String:
+	if property_path == "groups" and object is Node:
+		return "use_set_groups"
+	if property_path in object:
+		return "not_exported"
+	var is_godot_class := ClassDB.class_exists(object.get_class()) and ClassDB.class_get_api_type(object.get_class()) in [ClassDB.API_CORE, ClassDB.API_EDITOR]
+	return "no_such_property.%s" % object.get_class() if is_godot_class else "no_such_property"
+
+
+static func _describe_missing_property(object: Object, property_path: String) -> String:
+	var message := "%s has no property '%s'." % [object.get_class(), property_path]
+	if property_path == "groups" and object is Node:
+		return message + " Use set_groups."
+	return message + suggest_property_names(object, property_path)
+
+
+## The number of a choice given by its name: "Center", "center", "HORIZONTAL_ALIGNMENT_CENTER",
+## "Control.SIZE_EXPAND_FILL", or a list of names for flags. Empty when `input` is no name.
+static func _read_choice(object: Object, property_information: Dictionary, input: Variant) -> Dictionary:
+	if input is Array and int(property_information["hint"]) == PROPERTY_HINT_FLAGS:
+		var flags := 0
+		for flag_name: Variant in input:
+			var flag := _read_choice(object, property_information, flag_name) if flag_name is String else {"ok": true, "value": int(flag_name)}
+			if not flag.get("ok", false):
+				return flag
+			flags |= int(flag["value"])
+		return {"ok": true, "value": flags}
+	if not input is String or input.is_valid_float():
+		return {}
+	var constant_name: String = input.get_slice(".", input.get_slice_count(".") - 1).strip_edges()
+	if ClassDB.class_has_integer_constant(object.get_class(), constant_name):
+		return {"ok": true, "value": ClassDB.class_get_integer_constant(object.get_class(), constant_name)}
+
+	var is_flags := int(property_information["hint"]) == PROPERTY_HINT_FLAGS
+	var wanted_name := _simplify_name(constant_name)
+	var values_by_name := {}
+	var option_names := PackedStringArray()
+	var next_value := 1 if is_flags else 0
+	for option in String(property_information.get("hint_string", "")).split(",", false):
+		var option_name := option.get_slice(":", 0)
+		if option.contains(":"):
+			next_value = option.get_slice(":", 1).to_int()
+		values_by_name[_simplify_name(option_name)] = next_value
+		option_names.append(option_name)
+		next_value = next_value * 2 if is_flags else next_value + 1
+	if values_by_name.has(wanted_name):
+		return {"ok": true, "value": values_by_name[wanted_name]}
+	# "HORIZONTAL_ALIGNMENT_CENTER" for "Center", and "center" for "PresetCenter". The longest name
+	# wins, and two that fit equally are not guessed.
+	var fitting_names := values_by_name.keys().filter(func(name: String) -> bool: return name != "" and wanted_name.ends_with(name))
+	fitting_names.sort_custom(func(first: String, second: String) -> bool: return first.length() > second.length())
+	if fitting_names.is_empty() and wanted_name != "":
+		fitting_names = values_by_name.keys().filter(func(name: String) -> bool: return name.ends_with(wanted_name))
+		if fitting_names.size() > 1:
+			fitting_names.clear()
+	if fitting_names.is_empty():
+		return {"ok": false, "error": "'%s' is not one of the choices: %s." % [input, ", ".join(option_names)]}
+	return {"ok": true, "value": values_by_name[fitting_names[0]]}
+
+
+static func _simplify_name(name: String) -> String:
+	return RegEx.create_from_string("[^a-z0-9]").sub(name.to_lower(), "", true)
 
 
 ## Follows a path like "shape:radius" or "position:x" to its last part. Returns {"holder", "name"},
@@ -145,6 +248,9 @@ static func suggest_property_names(object: Object, wrong_name: String) -> String
 			similarity += 0.5
 		if similarity >= 0.5:
 			scored_candidates.append([similarity, candidate])
+	var script: Script = object.get_script()
+	if script != null and search_word in script.get_script_property_list().map(func(property: Dictionary) -> String: return String(property["name"]).to_lower()):
+		return " It is a variable of %s without @export, so a scene cannot keep a value for it. Write @export in front of it, or set it in the script." % script.resource_path
 	if scored_candidates.is_empty():
 		return " Use get_properties to see all properties."
 	scored_candidates.sort_custom(func(first: Array, second: Array) -> bool: return first[0] > second[0])

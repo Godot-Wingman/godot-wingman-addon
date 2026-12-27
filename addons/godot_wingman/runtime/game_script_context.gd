@@ -8,6 +8,8 @@ extends RefCounted
 ##   node(path)  - a node by path, relative to the current scene ("/root/..." for absolute)
 ##   output(x)   - adds a line to the result (print() works too)
 
+const NodeSearch := preload("../utils/node_search.gd")
+
 var tree: SceneTree
 var root: Window
 var scene: Node
@@ -26,7 +28,24 @@ func node(node_path: String) -> Node:
 		return null
 	if node_path == "" or node_path == ".":
 		return scene
-	return scene.get_node_or_null(NodePath(node_path))
+	return NodeSearch.find_node(scene, node_path)
+
+
+## The names these have inside a node, because AIs write them without thinking.
+func get_tree() -> SceneTree:
+	return tree
+
+
+func get_node(node_path: NodePath) -> Node:
+	return node(String(node_path))
+
+
+func get_node_or_null(node_path: NodePath) -> Node:
+	return node(String(node_path))
+
+
+func get_viewport() -> Viewport:
+	return root
 
 
 func get_output_lines() -> PackedStringArray:

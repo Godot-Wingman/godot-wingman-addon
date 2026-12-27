@@ -11,6 +11,7 @@ const WingmanSession := preload("../session/wingman_session.gd")
 const WingmanAi := preload("../session/wingman_ai.gd")
 
 const TELEMETRY_TEXT := "Version, system, Godot version, AI app, and how often each tool ran, failed or was refused. Never your project, files, prompts or IP address."
+const ERROR_REASONS_TEXT := "The kind of error, as a fixed code like TEXT_NOT_FOUND. Never the text of the error: it could hold names from your project."
 const TELEMETRY_OFF_BY_ENVIRONMENT_TEXT := "Switched off on this computer by the environment variable GODOT_WINGMAN_NO_TELEMETRY or DO_NOT_TRACK. Nothing is sent."
 const TELEMETRY_PAGE := "https://github.com/Godot-Wingman/godot-wingman/blob/main/docs/TELEMETRY.md"
 const PAGE_AI_APPS := 0
@@ -36,6 +37,7 @@ var _no_ai_hint: Label
 var _default_mode_button: OptionButton
 var _telemetry_box: CheckBox
 var _telemetry_hint: Label
+var _error_reasons_box: CheckBox
 ## connection id -> the card's status dot, to update it without rebuilding the card.
 var _status_dots: Dictionary = {}
 
@@ -405,10 +407,17 @@ func _build_privacy_page() -> Control:
 	page.add_theme_constant_override("separation", PanelStyle.scaled(8))
 	_telemetry_box = CheckBox.new()
 	_telemetry_box.text = "Share anonymous usage counts"
-	_telemetry_box.toggled.connect(func(is_on: bool) -> void: TelemetryConsent.write_choice(is_on))
+	_telemetry_box.toggled.connect(func(is_on: bool) -> void:
+		TelemetryConsent.write_choice(is_on, false)
+		_refresh_privacy())
 	page.add_child(_telemetry_box)
 	_telemetry_hint = PanelStyle.make_hint(TELEMETRY_TEXT)
 	page.add_child(_telemetry_hint)
+	_error_reasons_box = CheckBox.new()
+	_error_reasons_box.text = "Also share why tools failed"
+	_error_reasons_box.toggled.connect(func(is_on: bool) -> void: TelemetryConsent.write_choice(true, is_on))
+	page.add_child(_error_reasons_box)
+	page.add_child(PanelStyle.make_hint(ERROR_REASONS_TEXT))
 	var details_link := PanelStyle.make_link("Exactly what is sent", func() -> void: OS.shell_open(TELEMETRY_PAGE))
 	details_link.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	page.add_child(details_link)
@@ -421,4 +430,7 @@ func _refresh_privacy() -> void:
 	var is_switched_off := TelemetryConsent.is_switched_off_by_environment()
 	_telemetry_box.disabled = is_switched_off
 	_telemetry_box.set_pressed_no_signal(not is_switched_off and TelemetryConsent.read_choice() == TelemetryConsent.Choice.YES)
+	# Reasons without counts would say nothing.
+	_error_reasons_box.disabled = is_switched_off or not _telemetry_box.button_pressed
+	_error_reasons_box.set_pressed_no_signal(not is_switched_off and TelemetryConsent.are_error_reasons_shared())
 	_telemetry_hint.text = TELEMETRY_OFF_BY_ENVIRONMENT_TEXT if is_switched_off else TELEMETRY_TEXT

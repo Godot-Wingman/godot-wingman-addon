@@ -6,6 +6,24 @@ extends RefCounted
 const MINIMUM_PARTIAL_NAME_LENGTH := 3
 
 
+## The node at `node_path`, or null. The path starts at the root ("Player/Sprite2D"), but the ways a
+## running game and other tools write it are understood too: "./Player", "/root/Main/Player" and
+## "Main/Player". A real child with the name of the root comes first.
+static func find_node(scene_root: Node, node_path: String) -> Node:
+	if node_path == "" or node_path == ".":
+		return scene_root
+	var plain_path := node_path.trim_prefix("./").trim_prefix("/root/")
+	if plain_path == "" or plain_path.begins_with("/"):
+		return null
+	var found_node := scene_root.get_node_or_null(NodePath(plain_path))
+	if found_node != null:
+		return found_node
+	if plain_path == String(scene_root.name):
+		return scene_root
+	var path_below_root := plain_path.trim_prefix(String(scene_root.name) + "/")
+	return scene_root.get_node_or_null(NodePath(path_below_root)) if path_below_root != plain_path else null
+
+
 ## Paths of nodes whose name looks like the last part of `wanted_path` (same name in
 ## another place, different upper/lower case, or a name that contains it). Helps the AI
 ## fix a wrong path without listing the whole scene.

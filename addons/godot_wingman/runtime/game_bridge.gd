@@ -149,10 +149,8 @@ func _find_node(node_path: String) -> Variant:
 	var found_node: Node = null
 	if node_path.begins_with("/"):
 		found_node = get_tree().root.get_node_or_null(NodePath(node_path))
-	elif node_path == "" or node_path == ".":
-		found_node = current_scene
 	elif current_scene != null:
-		found_node = current_scene.get_node_or_null(NodePath(node_path))
+		found_node = NodeSearch.find_node(current_scene, node_path)
 	if found_node == null:
 		var hint := "Use get_game_tree to see the live nodes. Paths are relative to the current scene; use /root/Name for autoloads."
 		var similar_paths: Array[String] = []
@@ -310,7 +308,8 @@ func _set_properties(params: Dictionary) -> Variant:
 	if node is WingmanError:
 		return node
 	var changed := {}
-	var new_values: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
+	var given_values: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
+	var new_values := PropertyConversion.clean_property_names(node, given_values)
 	for property_path in new_values:
 		var conversion := PropertyConversion.convert_for_property(node, String(property_path), new_values[property_path], get_tree().current_scene)
 		if not conversion["ok"]:
@@ -387,7 +386,7 @@ func _execute_script(params: Dictionary) -> Variant:
 			ScriptSource.clean_log_entries(_logs_since(first_log_id), prepared_source["line_offset"])
 		)
 
-	var script_instance: RefCounted = script.new()
+	var script_instance: Object = script.new()
 	if "tree" in script_instance:
 		script_instance.tree = get_tree()
 		script_instance.root = get_tree().root
@@ -398,6 +397,8 @@ func _execute_script(params: Dictionary) -> Variant:
 	var result := {"result": ValueCodec.to_json_value(returned_value, get_tree().current_scene)}
 	if script_instance.has_method("get_output_lines") and not script_instance.get_output_lines().is_empty():
 		result["output"] = Array(script_instance.get_output_lines())
+	if script_instance is Node and not script_instance.is_inside_tree():
+		script_instance.free()
 	if not log_summary["printed"].is_empty():
 		result["printed"] = log_summary["printed"]
 	if not log_summary["problems"].is_empty():

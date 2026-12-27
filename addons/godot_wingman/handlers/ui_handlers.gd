@@ -255,10 +255,11 @@ func _build_node(description: Variant, scene_root: Node, created_nodes: Array[No
 			node.free()
 			return override_values
 		property_values.merge(override_values, true)
+	property_values = PropertyEditing.clean_property_names(node, property_values)
 	for property_path in property_values:
 		var conversion := PropertyEditing.convert_for_property(node, String(property_path), property_values[property_path], scene_root)
 		if not conversion["ok"]:
-			var property_error := WingmanError.new("INVALID_PROPERTY", "%s (%s): %s" % [location, node.name, conversion["error"]])
+			var property_error := WingmanError.new("INVALID_PROPERTY", "%s (%s): %s" % [location, node.name, conversion["error"]]).with_kind(conversion["kind"])
 			node.free()
 			return property_error
 		if PropertyEditing.is_anchors_preset(node, String(property_path)):

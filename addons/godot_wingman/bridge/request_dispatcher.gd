@@ -44,6 +44,8 @@ const PROJECT_PATH_PARAMETERS := {
 
 ## Method name -> Callable that handles it.
 var _handlers_by_method: Dictionary = {}
+## Godot's log (logging/log_capture.gd), to say where a handler broke down. Null in old versions.
+var log_capture: Variant = null
 
 
 func register_method(method_name: String, handler: Callable) -> void:
@@ -72,12 +74,13 @@ func dispatch(method_name: String, params: Variant) -> Dictionary:
 	if path_error != null:
 		return {"ok": false, "error": path_error.to_dictionary()}
 	var handler: Callable = _handlers_by_method[method_name]
+	var first_log_id: int = log_capture.get_next_entry_id() if log_capture != null else 0
 	var result: Variant = await handler.call(request_params)
 
 	# A script error inside a handler raises nothing: the call just ends and gives null.
 	# No handler answers null on purpose, so null is never a success.
 	if result == null:
-		result = WingmanError.broke_down(method_name)
+		result = WingmanError.broke_down(method_name, log_capture.get_entries(first_log_id, ["script_error"], "", 0) if log_capture != null else [])
 
 	if result is WingmanError:
 		return {"ok": false, "error": result.to_dictionary()}

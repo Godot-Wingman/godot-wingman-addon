@@ -11,6 +11,7 @@ const ValueCodec := preload("../utils/value_codec.gd")
 const NodePathUpdates := preload("../utils/node_path_updates.gd")
 const ProjectPath := preload("../utils/project_path.gd")
 const PropertyEditing := preload("../utils/property_editing.gd")
+const OutsideChanges := preload("../utils/outside_changes.gd")
 const OpenSceneSnapshots := preload("../session/open_scene_snapshots.gd")
 
 const DEFAULT_TREE_DEPTH := 8
@@ -122,10 +123,19 @@ func _open_scene(params: Dictionary) -> Variant:
 		return WingmanError.new("SCENE_NOT_FOUND", "No scene at '%s'." % scene_path, "Use list_files with filter \"*.tscn\" to find scenes.")
 	if not load(scene_path) is PackedScene:
 		return WingmanError.new("NOT_A_SCENE", "'%s' is not a scene." % scene_path, "Scripts are read with read_script; use list_files with filter \"*.tscn\" to find scenes.")
+	var was_reloaded := false
+	if EditorInterface.get_open_scenes().has(scene_path) and (bool(params.get("discard_changes", false)) or OpenSceneSnapshots.is_file_changed_outside(scene_path)):
+		ResourceLoader.load(scene_path, "", ResourceLoader.CACHE_MODE_REPLACE)
+		EditorInterface.reload_scene_from_path(scene_path)
+		await _context.get_scene_tree().process_frame
+		was_reloaded = true
 	EditorInterface.open_scene_from_path(scene_path)
 	await _context.get_scene_tree().process_frame
 	_show_matching_view()
-	return {"opened": scene_path, "root": _describe_root()}
+	var result := {"opened": scene_path, "root": _describe_root()}
+	if was_reloaded:
+		result["note"] = "The scene was loaded again from its file."
+	return result
 
 
 ## Shows the 2D view for a 2D scene and the 3D view for a 3D one, so the person sees what is being
@@ -244,20 +254,25 @@ func _add_node(params: Dictionary) -> Variant:
 
 	var node_type := String(params.get("type", ""))
 	var new_node: Variant = instantiate_node_type(node_type)
+	if new_node is WingmanError and new_node.code == "UNKNOWN_TYPE":
+		# The class may be in a file written a moment ago, outside Godot.
+		await OutsideChanges.scan_project(_context.get_scene_tree())
+		new_node = instantiate_node_type(node_type)
 	if new_node is WingmanError:
 		return new_node
-	if params.has("name"):
+	if String(params.get("name", "")) != "":
 		new_node.name = String(params["name"])
 
 	# Initial properties are set before the node enters the tree, so they need no undo step.
-	var initial_properties: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
+	var given_properties: Dictionary = params.get("properties", {}) if params.get("properties") is Dictionary else {}
+	var initial_properties := PropertyEditing.clean_property_names(new_node, given_properties)
 	var anchors_preset := -1
 	var values_in_world := {}  # "global_position" means something only when the node has its parent.
 	for property_path in initial_properties:
 		var conversion := PropertyEditing.convert_for_property(new_node, String(property_path), initial_properties[property_path], scene_root)
 		if not conversion["ok"]:
 			new_node.free()
-			return WingmanError.new("INVALID_PROPERTY", String(conversion["error"]))
+			return WingmanError.new("INVALID_PROPERTY", String(conversion["error"])).with_kind(conversion["kind"])
 		if PropertyEditing.is_anchors_preset(new_node, String(property_path)):
 			anchors_preset = int(conversion["value"])
 			continue
@@ -570,9 +585,10 @@ func _set_properties_for_batch(params: Dictionary) -> Variant:
 	var node: Variant = _context.find_node_to_change(String(params.get("node_path", "")))
 	if node is WingmanError:
 		return node
+	OutsideChanges.refresh_scripts_of(node)
 	var outcome := PropertyEditing.set_properties_with_undo(node, params.get("properties", {}), _context.get_undo_redo(), _context.get_edited_scene_root(), "Set properties of %s" % node.name)
 	if outcome.has("errors"):
-		return WingmanError.new("INVALID_PROPERTY", "; ".join(outcome["errors"]))
+		return WingmanError.new("INVALID_PROPERTY", "; ".join(outcome["errors"])).with_kind(outcome["kinds"][0])
 	return outcome
 
 #endregion

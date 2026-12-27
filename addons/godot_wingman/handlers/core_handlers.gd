@@ -109,7 +109,7 @@ func _execute_script(params: Dictionary) -> Variant:
 			compile_errors
 		)
 
-	var script_instance: RefCounted = script.new()
+	var script_instance: Object = script.new()
 	if "editor" in script_instance:
 		script_instance.editor = EditorInterface
 		script_instance.scene_root = _context.get_edited_scene_root()
@@ -120,14 +120,17 @@ func _execute_script(params: Dictionary) -> Variant:
 		return WingmanError.new("NO_RUN_FUNCTION", "The script has no run() function.")
 
 	var returned_value: Variant = await script_instance.run()
+	var encoded_value: Variant = ValueCodec.to_json_value(returned_value, _context.get_edited_scene_root())
 
 	var log_summary := ScriptSource.split_printed_and_problems(ScriptSource.clean_log_entries(_context.get_logs_since(first_log_id), prepared_source["line_offset"]))
 	var printed_lines: Array = log_summary["printed"]
 	var problems: Array = log_summary["problems"]
 
-	var result := {"result": ValueCodec.to_json_value(returned_value, _context.get_edited_scene_root())}
+	var result := {"result": encoded_value}
 	if script_instance.has_method("get_output_lines") and not script_instance.get_output_lines().is_empty():
 		result["output"] = Array(script_instance.get_output_lines())
+	if script_instance is Node and not script_instance.is_inside_tree():
+		script_instance.free()
 	if not printed_lines.is_empty():
 		result["printed"] = printed_lines
 	if not problems.is_empty():

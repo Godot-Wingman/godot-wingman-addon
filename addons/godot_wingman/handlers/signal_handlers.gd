@@ -64,7 +64,7 @@ func _connect_signal(params: Dictionary) -> Variant:
 	if not target.has_method(method_name):
 		if not bool(params.get("create_method", true)):
 			return WingmanError.new("METHOD_NOT_FOUND", "%s has no method '%s'." % [target.name, method_name], "Pass create_method: true to add it.")
-		var creation_problem: Variant = _add_method_to_script(target, method_name, _find_signal_arguments(source, signal_name), binds)
+		var creation_problem: Variant = await _add_method_to_script(target, method_name, _find_signal_arguments(source, signal_name), binds)
 		if creation_problem is WingmanError:
 			return creation_problem
 		created_method = true
@@ -198,10 +198,10 @@ func _add_method_to_script(target: Node, method_name: String, signal_arguments: 
 	var write_problem: Variant = script_handlers.write_script_source(script_path, source_code)
 	if write_problem is WingmanError:
 		return write_problem
-	var check: Dictionary = script_handlers.check_script(script_path)
+	var check: Dictionary = await script_handlers.check_script(script_path)
 	if not check["valid"]:
 		script_handlers.write_script_source(script_path, original_source_code)
-		script_handlers.check_script(script_path)
+		await script_handlers.check_script(script_path)
 		return WingmanError.new("SCRIPT_HAS_ERRORS", "'%s' has errors, so '%s' was not added to it: %s" % [script_path, method_name, JSON.stringify(check["problems"])], "Fix the script with edit_script first.")
 	return null
 

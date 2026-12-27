@@ -46,6 +46,19 @@ static func get_unsaved_scene_paths() -> PackedStringArray:
 	return PackedStringArray(read_unsaved_scenes(open_scenes).keys())
 
 
+## True when the file of an open scene without unsaved changes has something else than the scene: an
+## AI or a person changed it with another program.
+static func is_file_changed_outside(scene_path: String) -> bool:
+	if scene_path.get_extension() != "tscn" or (_can_ask_editor and get_unsaved_scene_paths().has(scene_path)):
+		return false
+	for scene_root in get_open_scene_roots():
+		if scene_root.scene_file_path == scene_path:
+			var text := _write_scene_text(scene_root)
+			# Older versions cannot tell this apart from changes that are not saved yet.
+			return _can_ask_editor and text != "" and not SceneDiff.compare(FileAccess.get_file_as_string(scene_path), text).is_empty()
+	return false
+
+
 ## True only when Godot itself says so (4.7 and newer), never from comparing the text.
 static func is_known_unsaved(scene_path: String) -> bool:
 	return _can_ask_editor and get_unsaved_scene_paths().has(scene_path)

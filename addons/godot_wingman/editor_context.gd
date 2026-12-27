@@ -8,6 +8,7 @@ extends RefCounted
 const WingmanError := preload("utils/wingman_error.gd")
 const ValueCodec := preload("utils/value_codec.gd")
 const NodeSearch := preload("utils/node_search.gd")
+const OutsideChanges := preload("utils/outside_changes.gd")
 const OpenSceneSnapshots := preload("session/open_scene_snapshots.gd")
 
 var plugin: EditorPlugin
@@ -47,12 +48,13 @@ func find_node_in_edited_scene(node_path: String) -> Variant:
 	var scene_root := get_edited_scene_root()
 	if scene_root == null:
 		return WingmanError.new("NO_OPEN_SCENE", "No scene is open in the editor.", "Open a scene first.")
-	if node_path == "" or node_path == ".":
-		return scene_root
-	var found_node := scene_root.get_node_or_null(NodePath(node_path.trim_prefix("./")))
-	# The root by its name, unless a child has that name too.
-	if found_node == null and node_path == scene_root.name:
-		return scene_root
+	var found_node := NodeSearch.find_node(scene_root, node_path)
+	if found_node == null and OutsideChanges.has_node_in_file(scene_root, node_path):
+		return WingmanError.new(
+			"SCENE_CHANGED_OUTSIDE",
+			"The file '%s' has a node at '%s', but the scene open in the editor does not. Either the file was changed outside Godot, or the node was deleted here and the scene is not saved yet." % [scene_root.scene_file_path, node_path],
+			"If the file is right, call open_scene with this path and discard_changes: true, then repeat the call. Do not call save_scene before that: it would write the old scene over the file."
+		)
 	if found_node == null:
 		var similar_paths := NodeSearch.find_similar_node_paths(scene_root, node_path)
 		var hint := "Paths are relative to the scene root, for example \"Player/Sprite2D\". Use get_scene_tree to see the paths."
