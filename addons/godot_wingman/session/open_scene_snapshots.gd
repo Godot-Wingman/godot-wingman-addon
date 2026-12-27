@@ -17,6 +17,8 @@ static var _can_ask_editor := EditorInterface.has_method("get_unsaved_scenes")
 
 ## Scene path -> hash of its file when it was opened or saved here, to know a change from outside.
 static var _known_file_hashes := {}
+## Scene path -> how many changes the scene had then. Only for scenes that were on screen.
+static var _known_change_counts := {}
 
 
 ## Scene path -> its text (PackedByteArray), for the scenes among `wanted_paths`. Scenes that were never saved have no path and
@@ -49,17 +51,23 @@ static func get_unsaved_scene_paths() -> PackedStringArray:
 	return PackedStringArray(read_unsaved_scenes(open_scenes).keys())
 
 
-## True when the file of an open scene without unsaved changes has something else than the scene: an
-## AI or a person changed it with another program.
+## True when the file of the scene on screen was changed by another program, and loading it again
+## loses nothing: the scene has no unsaved changes.
 static func is_file_changed_outside(scene_path: String) -> bool:
-	if scene_path.get_extension() != "tscn" or not is_file_new(scene_path) or (_can_ask_editor and get_unsaved_scene_paths().has(scene_path)):
+	var scene_root := EditorInterface.get_edited_scene_root()
+	if scene_root == null or scene_root.scene_file_path != scene_path or scene_path.get_extension() != "tscn" or not is_file_new(scene_path):
 		return false
-	for scene_root in get_open_scene_roots():
-		if scene_root.scene_file_path == scene_path:
-			var text := _write_scene_text(scene_root)
-			# Older versions cannot tell this apart from changes that are not saved yet.
-			return _can_ask_editor and text != "" and not SceneDiff.compare(FileAccess.get_file_as_string(scene_path), text).is_empty()
-	return false
+	var has_unsaved_changes: bool = get_unsaved_scene_paths().has(scene_path) if _can_ask_editor else _get_change_count(scene_root) != _known_change_counts.get(scene_path, -1)
+	if has_unsaved_changes:
+		return false
+	var text := _write_scene_text(scene_root)
+	return text != "" and not SceneDiff.compare(FileAccess.get_file_as_string(scene_path), text).is_empty()
+
+
+## Goes up with every change that can be undone. Godot compares it the same way to know what is unsaved.
+static func _get_change_count(scene_root: Node) -> int:
+	var undo_redo := EditorInterface.get_editor_undo_redo()
+	return undo_redo.get_history_undo_redo(undo_redo.get_object_history_id(scene_root)).get_version()
 
 
 ## True when the file is another one than when the scene was opened or saved here.
@@ -71,6 +79,11 @@ static func is_file_new(scene_path: String) -> bool:
 static func remember_file(scene_path: String) -> void:
 	if scene_path != "":
 		_known_file_hashes[scene_path] = FileAccess.get_md5(scene_path)
+		var scene_root := EditorInterface.get_edited_scene_root()
+		if scene_root != null and scene_root.scene_file_path == scene_path:
+			_known_change_counts[scene_path] = _get_change_count(scene_root)
+		else:
+			_known_change_counts.erase(scene_path)
 
 
 ## Called when another scene tab is shown: remembers the scenes that were just opened.

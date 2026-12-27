@@ -124,14 +124,14 @@ func _open_scene(params: Dictionary) -> Variant:
 	if not load(scene_path) is PackedScene:
 		return WingmanError.new("NOT_A_SCENE", "'%s' is not a scene." % scene_path, "Scripts are read with read_script; use list_files with filter \"*.tscn\" to find scenes.")
 	var was_reloaded := false
-	if EditorInterface.get_open_scenes().has(scene_path) and OpenSceneSnapshots.is_file_changed_outside(scene_path):
+	EditorInterface.open_scene_from_path(scene_path)
+	await _context.get_scene_tree().process_frame
+	if OpenSceneSnapshots.is_file_changed_outside(scene_path):
 		ResourceLoader.load(scene_path, "", ResourceLoader.CACHE_MODE_REPLACE)
 		EditorInterface.reload_scene_from_path(scene_path)
 		await _context.get_scene_tree().process_frame
 		OpenSceneSnapshots.remember_file(scene_path)
 		was_reloaded = true
-	EditorInterface.open_scene_from_path(scene_path)
-	await _context.get_scene_tree().process_frame
 	_show_matching_view()
 	var result := {"opened": scene_path, "root": _describe_root()}
 	if was_reloaded:
