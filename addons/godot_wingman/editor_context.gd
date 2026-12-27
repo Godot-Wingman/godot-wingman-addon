@@ -68,6 +68,22 @@ func find_node_in_edited_scene(node_path: String) -> Variant:
 	return found_node
 
 
+## An error when saving would write an open scene over a file that another program changed.
+func check_scene_conflicts() -> Variant:
+	var conflicts := OpenSceneSnapshots.find_conflicts()
+	if conflicts.is_empty():
+		return null
+	return describe_scene_conflict(conflicts[0])
+
+
+func describe_scene_conflict(scene_path: String) -> WingmanError:
+	return WingmanError.new(
+		"SCENE_CHANGED_OUTSIDE",
+		"The file '%s' was changed outside Godot since the scene was opened, so saving would undo that change." % scene_path,
+		"Keep the file: close_scene with discard_changes: true (loses the unsaved changes, so ask the person first), then open_scene. Keep the open scene: save_scene with overwrite: true."
+	)
+
+
 ## Like find_node_in_edited_scene(), for tools that change the node: also an error when the
 ## change would look right now but be gone after saving and opening the scene.
 func find_node_to_change(node_path: String) -> Variant:

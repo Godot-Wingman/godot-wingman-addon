@@ -30,6 +30,10 @@ func _run_game(params: Dictionary) -> Variant:
 		EditorInterface.stop_playing_scene()
 		await _context.get_scene_tree().create_timer(0.5).timeout
 
+	# Godot saves the open scenes before it runs the game.
+	var conflict: Variant = _context.check_scene_conflicts()
+	if conflict != null:
+		return conflict
 	_context.game_bridge.is_started_by_ai = true
 	var scene := String(params.get("scene", "main"))
 	match scene:

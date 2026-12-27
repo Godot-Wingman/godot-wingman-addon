@@ -124,5 +124,8 @@ func _safe_file_name() -> String:
 
 ## Exports read the files on disk, so unsaved changes in the editor must be saved first.
 func _save_all_scenes(_params: Dictionary) -> Variant:
+	var conflict: Variant = _context.check_scene_conflicts()
+	if conflict != null:
+		return conflict
 	EditorInterface.save_all_scenes()
 	return {"saved": true}

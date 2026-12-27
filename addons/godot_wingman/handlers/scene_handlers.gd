@@ -159,6 +159,8 @@ func _save_scene(params: Dictionary) -> Variant:
 		var scene_root: Node = _context.get_edited_scene_root()
 		if not (new_path.ends_with(".tscn") or new_path.ends_with(".scn")):
 			return WingmanError.new("INVALID_PATH", "The scene path must end with .tscn.", "For example \"res://levels/level_1.tscn\".")
+		if new_path == scene_root.scene_file_path and OpenSceneSnapshots.is_file_new(new_path) and not bool(params.get("overwrite", false)):
+			return _context.describe_scene_conflict(new_path)
 		var is_another_file := new_path != scene_root.scene_file_path and FileAccess.file_exists(new_path)
 		if is_another_file and not bool(params.get("overwrite", false)):
 			return WingmanError.new("ALREADY_EXISTS", "'%s' already exists." % new_path, "Choose another path, or pass overwrite: true.")
@@ -168,6 +170,9 @@ func _save_scene(params: Dictionary) -> Variant:
 		if not FileAccess.file_exists(new_path) or scene_root.scene_file_path != new_path:
 			return WingmanError.new("SAVE_FAILED", "The editor did not save the scene as '%s'." % new_path, "Read get_logs with levels [\"error\"] to see why.")
 		return {"saved_as": new_path}
+	var open_path: String = _context.get_edited_scene_root().scene_file_path
+	if OpenSceneSnapshots.is_file_new(open_path) and not bool(params.get("overwrite", false)):
+		return _context.describe_scene_conflict(open_path)
 	var written_paths: Array[String] = []
 	var note_written_path := func(written_path: String) -> void: written_paths.append(written_path)
 	_context.plugin.scene_saved.connect(note_written_path)
